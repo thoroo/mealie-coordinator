@@ -141,6 +141,72 @@ class CoordinatorTests(unittest.TestCase):
         message = request.call_args.args[4]["messages"][1]
         self.assertEqual(json.loads(message["content"]), {"targetLanguage": "German", "text": {"name": "Soup"}})
 
+    def test_translation_default_is_loaded_from_dotenv(self):
+        env_file = Path(self.workdir) / ".env"
+        env_file.write_text("MEALIE_DEFAULT_TRANSLATION_LANGUAGE=French\n", encoding="utf-8")
+        with patch.dict(os.environ, {}, clear=True), patch.object(recipe_ai, "translate", return_value=(TRANS, {})) as ai:
+            path = self.plan("--env-file", str(env_file), "translate", "carrot-soup")
+        ai.assert_called_once()
+        self.assertEqual(ai.call_args.args[-1], "French")
+        self.assertIsNone(ai.call_args.kwargs["source_language"])
+        self.assertEqual(storage.read(path)["translation"], {"sourceLanguage": None, "targetLanguage": "French"})
+
+    def test_prompt_selects_languages_once_per_batch_and_flags_take_precedence(self):
+        brief = "Translate from Italian into German"
+        selected = {"sourceLanguage": "Italian", "targetLanguage": "German"}
+        with patch.dict(os.environ, {"MEALIE_DEFAULT_TRANSLATION_LANGUAGE": "French"}), \
+                patch.object(recipe_ai, "generate_json", return_value=(selected, {})) as resolve, \
+                patch.object(recipe_ai, "translate", return_value=(TRANS, {})) as translate:
+            path = self.plan("translate", "carrot-soup", "lentil-soup", "--prompt", brief)
+        resolve.assert_called_once()
+        self.assertEqual(resolve.call_args.args[1], {"request": brief})
+        self.assertEqual(translate.call_count, 2)
+        for call in translate.call_args_list:
+            self.assertEqual(call.args[-1], "German")
+            self.assertEqual(call.kwargs["source_language"], "Italian")
+        self.assertEqual(storage.read(path)["translation"], selected)
+
+        with patch.object(recipe_ai, "generate_json", return_value=(selected, {})), \
+                patch.object(recipe_ai, "translate", return_value=(TRANS, {})) as translate:
+            path = self.plan("translate", "carrot-soup", "--prompt", brief, "--target-language", "French")
+        self.assertEqual(translate.call_args.args[-1], "French")
+        self.assertEqual(translate.call_args.kwargs["source_language"], "Italian")
+        self.assertEqual(storage.read(path)["translation"], {"sourceLanguage": "Italian", "targetLanguage": "French"})
+
+    def test_explicit_source_language_is_sent_with_translation(self):
+        reply = {"choices": [{"finish_reason": "stop", "message": {"content": '{"name": "Suppe"}'}}]}
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "dummy"}), \
+                patch.object(recipe_ai, "request", return_value=reply) as request:
+            recipe_ai.translate({"name": "Soup"}, "German", source_language="English")
+        data = json.loads(request.call_args.args[4]["messages"][1]["content"])
+        self.assertEqual(data, {"targetLanguage": "German", "sourceLanguage": "English", "text": {"name": "Soup"}})
+
+    def test_translation_without_target_warns_before_connecting(self):
+        env_file = Path(self.workdir) / ".env"
+        env_file.write_text("MEALIE_DEFAULT_TRANSLATION_LANGUAGE=\n", encoding="utf-8")
+        with patch.dict(os.environ, {}, clear=True), patch.object(cli, "Mealie") as connect, \
+                patch.object(recipe_ai, "translate") as translate, redirect_stderr(io.StringIO()) as error:
+            status = cli.main(["--env-file", str(env_file), "translate", "carrot-soup",
+                               "--source-language", "English", "--workdir", self.workdir])
+        self.assertEqual(status, 1)
+        self.assertIn("WARNING: No target language specified", error.getvalue())
+        connect.assert_not_called()
+        translate.assert_not_called()
+        self.assertEqual(list(Path(self.workdir).glob("*.json")), [])
+
+    def test_source_only_prompt_does_not_supply_a_target(self):
+        env_file = Path(self.workdir) / ".env"
+        env_file.touch()
+        languages = {"sourceLanguage": "English", "targetLanguage": None}
+        with patch.dict(os.environ, {}, clear=True), \
+                patch.object(recipe_ai, "generate_json", return_value=(languages, {})), \
+                patch.object(recipe_ai, "translate") as translate:
+            _, error = self.run_cli("--env-file", str(env_file), "translate", "carrot-soup",
+                                    "--prompt", "Translate from English", "--workdir", self.workdir, status=1)
+        self.assertIn("WARNING: No target language specified", error)
+        translate.assert_not_called()
+        self.assertEqual(list(Path(self.workdir).glob("*.json")), [])
+
     def test_translation_rejects_changed_amounts_extra_fields_and_links(self):
         for changed in (
             {**TRANS, "recipeInstructions/0/text": "Koka i 20 minuter."},
@@ -148,7 +214,7 @@ class CoordinatorTests(unittest.TestCase):
             {**TRANS, "description": "En soppa https://example.com"},
         ):
             with self.subTest(changed=changed), patch.object(recipe_ai, "translate", return_value=(changed, {})):
-                self.run_cli("translate", "carrot-soup", "--workdir", self.workdir, status=1)
+                self.run_cli("translate", "carrot-soup", "--target-language", "Swedish", "--workdir", self.workdir, status=1)
         self.assertEqual(list(Path(self.workdir).iterdir()), [])
         self.assertEqual(self.api.writes, [])
 

@@ -4,7 +4,8 @@ import re
 import shlex
 from pathlib import Path
 
-KEYS = {"MEALIE_URL", "MEALIE_TOKEN", "OPENAI_API_KEY", "OPENAI_MODEL"}
+TRANSLATION_LANGUAGE_KEY = "MEALIE_DEFAULT_TRANSLATION_LANGUAGE"
+KEYS = {"MEALIE_URL", "MEALIE_TOKEN", "OPENAI_API_KEY", "OPENAI_MODEL", TRANSLATION_LANGUAGE_KEY}
 ASSIGNMENT = re.compile(r"(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)")
 
 
@@ -48,3 +49,7 @@ def load_env(path=None):
 
 def model_name():
     return os.environ.get("OPENAI_MODEL", "").strip() or "gpt-6.1-terra"
+
+
+def default_translation_language():
+    return os.environ.get(TRANSLATION_LANGUAGE_KEY, "").strip()

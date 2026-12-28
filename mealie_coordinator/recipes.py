@@ -131,11 +131,13 @@ def ingredient_rows(recipe, args):
     return rows
 
 
-def propose(recipe, args):
+def propose(recipe, args, languages=None):
     if args.command == "translate":
         fields = recipe_ai.text_slots(recipe)
         source = {key: value for key, (_, value) in fields.items()}
-        translated, usage = recipe_ai.translate(source, args.language)
+        translated, usage = recipe_ai.translate(
+            source, languages["targetLanguage"], source_language=languages["sourceLanguage"],
+        )
         return recipe_ai.translation_patch(recipe, fields, translated), usage
 
     if args.command == "description":
@@ -149,7 +151,7 @@ def propose(recipe, args):
     return {key: value for key, value in changes.items() if recipe.get(key) != value}, usage
 
 
-def make_plan(api, args):
+def make_plan(api, args, languages=None):
     plan = {"version": 1, "server": api.base, "operation": args.command, "jobs": []}
     if args.command == "add":
         if args.url is not None:
@@ -161,10 +163,12 @@ def make_plan(api, args):
             job = {"source": "prompt", "proposal": validate_draft(proposal), "usage": usage}
         plan["jobs"].append({**job, "status": "planned"})
     else:
+        if languages is not None:
+            plan["translation"] = languages
         for item in select_recipes(api, args.recipes, getattr(args, "all", False)):
             recipe = get_recipe(api, item)
             print(f"Planning {recipe['name']} ({recipe['slug']})", flush=True, file=sys.stderr)
-            changes, usage = propose(recipe, args)
+            changes, usage = propose(recipe, args, languages)
             plan["jobs"].append({
                 "before": recipe, "changes": changes, "usage": usage, "status": "planned",
             })
@@ -191,6 +195,9 @@ def normalized(recipe):
 
 
 def show(plan):
+    if languages := plan.get("translation"):
+        source = languages["sourceLanguage"] or "auto-detect"
+        print(f"Translation: {source} → {languages['targetLanguage']}")
     for job in plan["jobs"]:
         if plan["operation"] == "add":
             print(f"Add from {job['source']} [{job['status']}]")

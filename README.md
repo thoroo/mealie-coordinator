@@ -30,11 +30,18 @@ Ask follow-ups in the same session, such as “Which of those use lentils?” Us
 
 ## Recipes
 
-Find a slug or UUID with `python3 -m mealie_coordinator list --search soup`. Translation defaults to Swedish and keeps quantities, units, and shared food links in place. Use `--all` to select the entire visible collection.
+Find a slug or UUID with `python3 -m mealie_coordinator list --search soup`. Translation detects the source language by default. Set `MEALIE_DEFAULT_TRANSLATION_LANGUAGE` in `.env` if you want a default target. If the target is missing, the CLI warns and exits without creating a plan. Explicit arguments take precedence over languages in a prompt, which take precedence over the configured default. A prompt sets languages for the whole plan. Translation preserves quantities, units, and shared food links. Use `--all` to select the entire visible collection.
 
 ```bash
 python3 -m mealie_coordinator translate carrot-soup
-python3 -m mealie_coordinator translate carrot-soup lentil-stew --language German
+python3 -m mealie_coordinator translate carrot-soup lentil-stew --target-language German
+python3 -m mealie_coordinator translate carrot-soup --source-language English --language French
+python3 -m mealie_coordinator translate carrot-soup --prompt 'Translate from English into Italian'
+```
+
+`--language` is an alias for `--target-language`. Use `--source-language auto` to explicitly request source detection.
+
+```bash
 python3 -m mealie_coordinator description carrot-soup --text 'A creamy carrot soup with ginger.'
 python3 -m mealie_coordinator description carrot-soup lentil-stew --rewrite
 ```

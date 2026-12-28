@@ -5,10 +5,16 @@ import os
 import sys
 from pathlib import Path
 
-from . import assistant, recipes
+from . import assistant, recipe_ai, recipes
 from .client import Mealie
 from .config import load_env
 from .storage import read
+
+def nonempty_argument(text):
+    if not text.strip():
+        raise argparse.ArgumentTypeError("must contain text")
+    return text.strip()
+
 
 def parse_args(argv):
     parser = argparse.ArgumentParser(prog="mealie-coordinator", description="Ask about your Mealie library or plan recipe changes.")
@@ -29,7 +35,12 @@ def parse_args(argv):
     translate = plan_command("translate", "Plan translation for one or more recipes")
     translate.add_argument("recipes", nargs="*", metavar="RECIPE", help="Recipe slugs or UUIDs")
     translate.add_argument("--all", action="store_true", help="Select every visible recipe")
-    translate.add_argument("--language", default="Swedish", help="Target language (default Swedish)")
+    translate.add_argument("--target-language", "--language", type=nonempty_argument,
+                           help="Output language (falls back to the prompt or configuration)")
+    translate.add_argument("--source-language", type=nonempty_argument,
+                           help="Input language, or 'auto' to detect it")
+    translate.add_argument("--prompt", type=nonempty_argument,
+                           help="Optional language request, such as 'Translate from English into French'")
 
     description = plan_command("description", "Plan a description update")
     description.add_argument("recipes", nargs="+", metavar="RECIPE", help="Recipe slugs or UUIDs")
@@ -63,8 +74,6 @@ def parse_args(argv):
     args = parser.parse_args(argv)
     if args.command == "translate" and bool(args.recipes) == args.all:
         translate.error("provide recipe slugs or UUIDs, or use --all")
-    if args.command == "translate" and not args.language.strip():
-        translate.error("--language requires a language name")
     if args.command == "add" and args.language is not None and args.prompt is None:
         add.error("--language is for --prompt")
     return args
@@ -78,6 +87,9 @@ def main(argv=None):
         if args.command == "show":
             recipes.show(read(args.plan))
             return 0
+        languages = None
+        if args.command == "translate":
+            languages = recipe_ai.translation_languages(args.source_language, args.target_language, args.prompt)
         api = Mealie()
         if args.command in (None, "chat"):
             assistant.interactive(assistant.Session(api))
@@ -107,10 +119,13 @@ def main(argv=None):
                         label = row.get("display") or row.get("originalText") or row.get("note")
                         print(f"{index}\t{label or row.get('title') or '(blank)'}")
                     return 0
-            path, plan = recipes.make_plan(api, args)
+            path, plan = recipes.make_plan(api, args, languages)
             recipes.show(plan)
             print(f"Plan saved to {path}")
         return 0
+    except recipe_ai.MissingTargetLanguage as exc:
+        print(f"WARNING: {exc}", file=sys.stderr)
+        return 1
     except BlockingIOError:
         print("ERROR: Another process is applying a plan in this directory", file=sys.stderr)
         return 1
