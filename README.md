@@ -1,10 +1,17 @@
 # Mealie Coordinator
 
+> **Work in progress.** Mealie Coordinator is still under active development.
+
 Ask questions about your connected Mealie collection, or create a reviewable plan to translate, edit, or add recipes.
 
 ## Setup
 
 Use Git and Python 3.10 or later.
+
+```bash
+git clone https://github.com/thoroo/mealie-coordinator.git
+cd mealie-coordinator
+```
 
 ### Linux
 
