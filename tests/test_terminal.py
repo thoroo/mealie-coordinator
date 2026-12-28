@@ -20,6 +20,13 @@ class TerminalTests(unittest.TestCase):
         self.assertNotIn(session.model, status)
         self.assertNotIn("/model", terminal.command(session, "/help").text)
 
+    def test_review_preserves_windows_paths(self):
+        session = assistant.Session(Mealie())
+        plan = r"C:\Users\Mealie\recipe plans\plan.json"
+        with patch.object(terminal, "read", return_value={"jobs": []}) as reader:
+            terminal.command(session, f"/review {plan}")
+        self.assertEqual(reader.call_args.args[0], Path(plan))
+
     def test_review_uses_local_plan_and_clear_resets_history(self):
         session = assistant.Session(Mealie())
         session.history.append({"role": "user", "content": "soup"})

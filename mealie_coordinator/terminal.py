@@ -1,7 +1,6 @@
 """Interactive chat commands shared by the terminal views."""
 import io
 import os
-import shlex
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -35,16 +34,17 @@ def library_host(session):
 
 def command(session, line):
     try:
-        name, *args = shlex.split(line)
-        if name in ("/quit", "/exit") and not args:
+        name, *args = line.split(maxsplit=1)
+        argument = args[0].rstrip() if args else ""
+        if name in ("/quit", "/exit") and not argument:
             return CommandResult(exit=True)
-        if name == "/help" and not args:
+        if name == "/help" and not argument:
             listing = "\n".join(f"{key:8}  {value}" for key, value in COMMANDS.items())
             return CommandResult(listing)
-        if name == "/clear" and not args:
+        if name == "/clear" and not argument:
             session.history.clear()
             return CommandResult("Conversation cleared.", clear=True)
-        if name == "/status" and not args:
+        if name == "/status" and not argument:
             return CommandResult(
                 f"Library  {library_host(session)}\n"
                 f"Access   Read-only chat\n"
@@ -52,10 +52,12 @@ def command(session, line):
                 f"OpenAI key  {'Configured' if os.getenv('OPENAI_API_KEY') else 'Missing'}"
             )
         if name == "/review":
-            if len(args) != 1:
+            if len(argument) >= 2 and argument[0] in ("'", '"') and argument[0] == argument[-1]:
+                argument = argument[1:-1]
+            if not argument:
                 return CommandResult("Usage: /review PATH")
             output = io.StringIO()
-            recipes.show(read(Path(args[0]).expanduser()), stream=output)
+            recipes.show(read(Path(argument).expanduser()), stream=output)
             return CommandResult(output.getvalue().rstrip() or "This plan has no changes to show.")
         return CommandResult("Unknown command or arguments. Use /help to see commands.")
     except CHAT_ERRORS as exc:

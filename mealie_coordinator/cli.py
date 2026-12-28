@@ -1,6 +1,5 @@
 """Command-line entry point for Mealie Coordinator."""
 import argparse
-import fcntl
 import os
 import sys
 from pathlib import Path
@@ -8,7 +7,7 @@ from pathlib import Path
 from . import assistant, recipe_ai, recipes, terminal
 from .client import Mealie
 from .config import load_env
-from .storage import read
+from .storage import PlanDirectoryBusy, lock_applies, read
 
 def nonempty_argument(text):
     if not text.strip():
@@ -82,7 +81,8 @@ def parse_args(argv):
 
 def main(argv=None):
     args = parse_args(argv)
-    os.umask(0o077)
+    if os.name == "posix":
+        os.umask(0o077)
     try:
         load_env(args.env_file)
         if args.command == "show":
@@ -103,14 +103,9 @@ def main(argv=None):
                 if any(args.search.casefold() in column.casefold() for column in columns):
                     print("\t".join(columns))
         elif args.command == "apply":
-            # Lock the directory so atomic journal replacement cannot release the lock.
             path = args.plan.resolve()
-            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with lock_applies(path.parent):
                 recipes.apply(api, path, read(path), args.execute)
-            finally:
-                os.close(directory)
         else:
             if args.command == "ingredients":
                 args.recipes = [args.recipe]
@@ -127,7 +122,7 @@ def main(argv=None):
     except recipe_ai.MissingTargetLanguage as exc:
         print(f"WARNING: {exc}", file=sys.stderr)
         return 1
-    except BlockingIOError:
+    except PlanDirectoryBusy:
         print("ERROR: Another process is applying a plan in this directory", file=sys.stderr)
         return 1
     except (OSError, RuntimeError, ValueError, TypeError, KeyError, IndexError) as exc:

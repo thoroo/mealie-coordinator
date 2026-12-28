@@ -4,7 +4,9 @@ Ask questions about your connected Mealie collection, or create a reviewable pla
 
 ## Setup
 
-Use Python 3.10+ on Linux. From the project folder, copy the configuration template and fill in the values.
+Use Git and Python 3.10 or later.
+
+### Linux
 
 ```bash
 python3 -m venv .venv
@@ -14,11 +16,23 @@ cp .env.example .env
 chmod 600 .env
 ```
 
+### Windows PowerShell
+
+```powershell
+py -3 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -e .
+Copy-Item .env.example .env
+```
+
+On Windows, keep the project and any plan files in a folder your account controls.
+
+### Configure and run
+
 Set `MEALIE_URL` to the server's base URL without the `/api` suffix. Create `MEALIE_TOKEN` under **User Settings → API Tokens** in Mealie. Set `OPENAI_API_KEY` and an `OPENAI_MODEL` available to your API account that supports function calling and JSON mode. Those two settings are used for chat, translation, AI description rewrites, and prompt-based drafts.
 
 The CLI reads `.env` from the directory where you run it. Set `--env-file /path/to/settings.env` before a subcommand to choose another file. Exported shell variables take precedence. Values can be quoted, and variable references are treated literally.
 
-Start the CLI inside the activated virtual environment.
+Start the CLI with `mealie-coordinator` inside the activated virtual environment on Linux. On Windows, run `.\.venv\Scripts\mealie-coordinator.exe` from PowerShell or Windows Terminal.
 
 ## Ask about your recipes
 

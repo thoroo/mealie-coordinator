@@ -1,12 +1,15 @@
 import copy
+import errno
 import io
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 from mealie_coordinator import cli, recipe_ai, storage
 
@@ -77,8 +80,9 @@ class CoordinatorTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.workdir = temp.name
         self.api = Mealie()
-        old_umask = os.umask(0o077)
-        self.addCleanup(os.umask, old_umask)
+        if os.name == "posix":
+            old_umask = os.umask(0o077)
+            self.addCleanup(os.umask, old_umask)
 
     def run_cli(self, *args, status=0):
         with patch.object(cli, "Mealie", return_value=self.api), \
@@ -90,6 +94,34 @@ class CoordinatorTests(unittest.TestCase):
     def plan(self, *args):
         output, _ = self.run_cli(*args, "--workdir", self.workdir)
         return Path(output.split("Plan saved to ")[-1].strip())
+
+    def test_concurrent_apply_lock_releases_after_use(self):
+        directory = Path(self.workdir)
+        code = (
+            "from pathlib import Path\n"
+            "from sys import argv\n"
+            "from mealie_coordinator.storage import PlanDirectoryBusy, lock_applies\n"
+            "try:\n"
+            "    with lock_applies(Path(argv[1])): pass\n"
+            "except PlanDirectoryBusy:\n"
+            "    raise SystemExit(7)\n"
+        )
+        args = [sys.executable, "-c", code, str(directory)]
+        with storage.lock_applies(directory):
+            self.assertEqual(subprocess.run(args, timeout=5).returncode, 7)
+        self.assertEqual(subprocess.run(args, timeout=5).returncode, 0)
+
+    def test_windows_lock_uses_one_byte_and_reports_contention(self):
+        directory = Path(self.workdir)
+        msvcrt = Mock(LK_NBLCK=1, LK_UNLCK=2)
+        with patch.object(storage.os, "name", "nt"), patch.dict(sys.modules, {"msvcrt": msvcrt}):
+            with storage.lock_applies(directory):
+                descriptor = msvcrt.locking.call_args.args[0]
+                self.assertEqual(msvcrt.locking.call_args, call(descriptor, msvcrt.LK_NBLCK, 1))
+            self.assertEqual(msvcrt.locking.call_args, call(descriptor, msvcrt.LK_UNLCK, 1))
+            msvcrt.locking.side_effect = OSError(errno.EACCES, "Locking violation")
+            with self.assertRaises(storage.PlanDirectoryBusy), storage.lock_applies(directory):
+                self.fail("Acquired a lock held by another process")
 
     def test_search_and_batch_translation_preflight(self):
         output, _ = self.run_cli("list", "--search", "CARROT")
