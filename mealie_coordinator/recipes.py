@@ -194,21 +194,21 @@ def normalized(recipe):
     return result
 
 
-def show(plan):
+def show(plan, *, stream=None):
     if languages := plan.get("translation"):
         source = languages["sourceLanguage"] or "auto-detect"
-        print(f"Translation: {source} → {languages['targetLanguage']}")
+        print(f"Translation: {source} → {languages['targetLanguage']}", file=stream)
     for job in plan["jobs"]:
         if plan["operation"] == "add":
-            print(f"Add from {job['source']} [{job['status']}]")
-            print(json.dumps(job["proposal"], ensure_ascii=False, indent=2))
+            print(f"Add from {job['source']} [{job['status']}]", file=stream)
+            print(json.dumps(job["proposal"], ensure_ascii=False, indent=2), file=stream)
             if job.get("createdSlug"):
-                print(f"Mealie slug: {job['createdSlug']}")
+                print(f"Mealie slug: {job['createdSlug']}", file=stream)
             continue
         before, changes = job["before"], job["changes"]
-        print(f"{before['name']} ({before['slug']}) [{job['status']}]")
+        print(f"{before['name']} ({before['slug']}) [{job['status']}]", file=stream)
         if not changes:
-            print("  No changes")
+            print("  No changes", file=stream)
             continue
         old = {key: before.get(key) for key in changes}
         new = {**old, **changes}
@@ -216,7 +216,7 @@ def show(plan):
         old = json.dumps(normalized(old), ensure_ascii=False, indent=2, sort_keys=True)
         new = json.dumps(normalized(new), ensure_ascii=False, indent=2, sort_keys=True)
         for line in difflib.unified_diff(old.splitlines(), new.splitlines(), "before", "proposed", n=1):
-            print(line)
+            print(line, file=stream)
 
 
 def patch_body(changes):

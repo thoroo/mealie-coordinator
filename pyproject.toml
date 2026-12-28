@@ -8,6 +8,7 @@ version = "0.1.0"
 description = "A conversational, review-first CLI for Mealie"
 readme = "README.md"
 requires-python = ">=3.10"
+dependencies = ["prompt-toolkit>=3.0.50,<4"]
 
 [project.scripts]
 mealie-coordinator = "mealie_coordinator.cli:main"

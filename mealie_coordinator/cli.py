@@ -5,7 +5,7 @@ import os
 import sys
 from pathlib import Path
 
-from . import assistant, recipe_ai, recipes
+from . import assistant, recipe_ai, recipes, terminal
 from .client import Mealie
 from .config import load_env
 from .storage import read
@@ -20,7 +20,8 @@ def parse_args(argv):
     parser = argparse.ArgumentParser(prog="mealie-coordinator", description="Ask about your Mealie library or plan recipe changes.")
     parser.add_argument("--env-file", type=Path, help="Load settings from this file instead of .env")
     commands = parser.add_subparsers(dest="command")
-    commands.add_parser("chat", help="Start a conversation about the connected recipe library")
+    chat = commands.add_parser("chat", help="Start a conversation about the connected recipe library")
+    chat.add_argument("--plain", action="store_true", help="Use a line-by-line prompt")
     ask = commands.add_parser("ask", help="Ask one question about your recipe library")
     ask.add_argument("question", nargs="+", help="Question to answer using Mealie")
 
@@ -92,7 +93,7 @@ def main(argv=None):
             languages = recipe_ai.translation_languages(args.source_language, args.target_language, args.prompt)
         api = Mealie()
         if args.command in (None, "chat"):
-            assistant.interactive(assistant.Session(api))
+            terminal.interactive(assistant.Session(api), plain=getattr(args, "plain", False))
         elif args.command == "ask":
             answer = assistant.Session(api).ask(" ".join(args.question))
             print(assistant.printable(answer))

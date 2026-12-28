@@ -7,6 +7,9 @@ Ask questions about your connected Mealie collection, or create a reviewable pla
 Use Python 3.10+ on Linux. From the project folder, copy the configuration template and fill in the values.
 
 ```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -e .
 cp .env.example .env
 chmod 600 .env
 ```
@@ -15,18 +18,28 @@ Set `MEALIE_URL` to the server's base URL without the `/api` suffix. Create `MEA
 
 The CLI reads `.env` from the directory where you run it. Set `--env-file /path/to/settings.env` before a subcommand to choose another file. Exported shell variables take precedence. Values can be quoted, and variable references are treated literally.
 
-Run directly from the project with `python3 -m mealie_coordinator`, or install the `mealie-coordinator` command with `pip install -e .` in a virtual environment.
+Start the CLI inside the activated virtual environment.
 
 ## Ask about your recipes
 
-Start an interactive session by running the CLI without a subcommand, or send a single question with `ask`.
+Run the CLI without a subcommand to open the full-screen chat, or use `ask` for one question. Use `chat --plain` for a line-by-line prompt. The CLI also uses the plain prompt when piped or when the terminal dependency is unavailable.
 
 ```bash
 python3 -m mealie_coordinator
 python3 -m mealie_coordinator ask "What soups are in my collection?"
 ```
 
-Ask follow-ups in the same session, such as “Which of those use lentils?” Use `/clear` to reset the conversation and `/quit` to exit. Chat reads recipe summaries and details from Mealie and sends relevant results to OpenAI. It uses read-only recipe access. Recipe changes use the plan and apply commands below. [OpenAI function calling guide](https://developers.openai.com/api/docs/guides/function-calling)
+Ask follow-ups in the same session, such as “Which of those use lentils?” Press Enter to send, Alt+Enter to add a line, and Tab to complete slash commands. Use Page Up and Page Down to scroll the transcript.
+
+| Command | Action |
+| --- | --- |
+| `/status` | Show the Mealie host and translation default |
+| `/review PATH` | Preview a saved plan |
+| `/clear` | Reset the conversation |
+| `/help` | List commands |
+| `/quit` | Exit the session |
+
+Chat reads recipe summaries and details from Mealie and sends relevant results to OpenAI. Recipe changes use the plan and apply commands below. [OpenAI function calling guide](https://developers.openai.com/api/docs/guides/function-calling)
 
 ## Recipes
 

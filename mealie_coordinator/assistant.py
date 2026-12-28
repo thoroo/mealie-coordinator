@@ -131,6 +131,7 @@ class Session:
     def __init__(self, api):
         self.api = api
         self.history = []
+        self.model = model_name()
 
     def ask(self, question):
         key = os.getenv("OPENAI_API_KEY")
@@ -142,7 +143,7 @@ class Session:
         for _ in range(MAX_ROUNDS):
             reply = client.request(
                 "https://api.openai.com/v1", key, "POST", "/chat/completions",
-                {"model": model_name(), "messages": messages, "tools": TOOLS,
+                {"model": self.model, "messages": messages, "tools": TOOLS,
                  "store": False, "parallel_tool_calls": False, "max_completion_tokens": 4000},
                 timeout=300,
             )
@@ -170,35 +171,3 @@ class Session:
 
 def printable(answer):
     return re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", "", answer)
-
-
-def interactive(session):
-    # The standard readline integration adds editing and history on supported terminals.
-    try:
-        import readline  # noqa: F401
-    except ImportError:
-        pass
-    print("Mealie Coordinator · Ask about your recipes. /help for commands.")
-    while True:
-        try:
-            question = input("mealie> ").strip()
-        except (EOFError, KeyboardInterrupt):
-            print()
-            return
-        if not question:
-            continue
-        if question in {"/quit", "/exit"}:
-            return
-        if question == "/help":
-            print("/clear resets the conversation. /quit exits. Recipe edits use the CLI subcommands.")
-            continue
-        if question == "/clear":
-            session.history.clear()
-            print("Conversation cleared.")
-            continue
-        try:
-            print(printable(session.ask(question)))
-        except (RuntimeError, OSError, ValueError, KeyError, TypeError, IndexError) as exc:
-            print(f"Error: {printable(str(exc))}")
-        except KeyboardInterrupt:
-            print("\nRequest cancelled.")
