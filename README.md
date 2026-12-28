@@ -1,0 +1,71 @@
+# Mealie Coordinator
+
+Ask questions about your connected Mealie collection, or create a reviewable plan to translate, edit, or add recipes.
+
+## Setup
+
+Use Python 3.10+ on Linux. From the project folder, copy the configuration template and fill in the values.
+
+```bash
+cp .env.example .env
+chmod 600 .env
+```
+
+Set `MEALIE_URL` to the server's base URL without the `/api` suffix. Create `MEALIE_TOKEN` under **User Settings → API Tokens** in Mealie. Set `OPENAI_API_KEY` and an `OPENAI_MODEL` available to your API account that supports function calling and JSON mode. Those two settings are used for chat, translation, AI description rewrites, and prompt-based drafts.
+
+The CLI reads `.env` from the directory where you run it. Set `--env-file /path/to/settings.env` before a subcommand to choose another file. Exported shell variables take precedence. Values can be quoted, and variable references are treated literally.
+
+Run directly from the project with `python3 -m mealie_coordinator`, or install the `mealie-coordinator` command with `pip install -e .` in a virtual environment.
+
+## Ask about your recipes
+
+Start an interactive session by running the CLI without a subcommand, or send a single question with `ask`.
+
+```bash
+python3 -m mealie_coordinator
+python3 -m mealie_coordinator ask "What soups are in my collection?"
+```
+
+Ask follow-ups in the same session, such as “Which of those use lentils?” Use `/clear` to reset the conversation and `/quit` to exit. Chat reads recipe summaries and details from Mealie and sends relevant results to OpenAI. It uses read-only recipe access. Recipe changes use the plan and apply commands below. [OpenAI function calling guide](https://developers.openai.com/api/docs/guides/function-calling)
+
+## Recipes
+
+Find a slug or UUID with `python3 -m mealie_coordinator list --search soup`. Translation defaults to Swedish and keeps quantities, units, and shared food links in place. Use `--all` to select the entire visible collection.
+
+```bash
+python3 -m mealie_coordinator translate carrot-soup
+python3 -m mealie_coordinator translate carrot-soup lentil-stew --language German
+python3 -m mealie_coordinator description carrot-soup --text 'A creamy carrot soup with ginger.'
+python3 -m mealie_coordinator description carrot-soup lentil-stew --rewrite
+```
+
+`--rewrite` drafts a Swedish description from each recipe's ingredients and instructions. Display ingredient row numbers before editing. `--set` replaces a free-text line, `--note` edits a note, `--quantity` edits a structured amount in its current unit, and `--append` adds a free-text line. You can combine ingredient edits in one plan.
+
+```bash
+python3 -m mealie_coordinator ingredients carrot-soup
+python3 -m mealie_coordinator ingredients carrot-soup --quantity '1=300' --note '1=peeled'
+python3 -m mealie_coordinator ingredients carrot-soup --append '1 pinch of black pepper'
+```
+
+## Add a recipe
+
+URL imports use Mealie's native recipe scraper. The URL plan shows the source, and Mealie fetches and parses it during apply. A text brief generates a recipe draft for review before import. Review the quantities and cooking steps before applying a draft. [Mealie API reference](https://demo.mealie.io/docs)
+
+```bash
+python3 -m mealie_coordinator add --url 'https://example.com/recipes/lentil-soup'
+python3 -m mealie_coordinator add --prompt 'A 25-minute red lentil soup for four with lemon and spinach' --language Swedish
+```
+
+## Review and apply
+
+Planning prints the proposal and saves a private JSON file under `coordinator-data/` by default. Use `--workdir` to choose another directory. Replace `PLAN.json` below with the path printed by the planning command.
+
+```bash
+python3 -m mealie_coordinator show PLAN.json
+python3 -m mealie_coordinator apply PLAN.json
+python3 -m mealie_coordinator apply PLAN.json --execute
+```
+
+`show` works offline. `apply` checks the current state of every recipe in the batch before writing. If a recipe changed after planning, make a fresh plan. Writes run one recipe at a time and are journaled in the plan file. A later failure can leave earlier recipes saved. If a write needs review, check the journal and the live recipe in Mealie before making a new plan. Keep the plan files private. They contain recipe snapshots and results.
+
+Run `python3 -m unittest -v` for the local test suite.

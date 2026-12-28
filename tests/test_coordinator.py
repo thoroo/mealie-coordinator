@@ -1,0 +1,194 @@
+import copy
+import io
+import json
+import os
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
+
+from mealie_coordinator import cli, recipe_ai, storage
+
+FOOD_ID="00000000-0000-4000-8000-000000000001"
+RID="00000000-0000-4000-8000-000000000002"
+RECIPE={"id":RID,"slug":"carrot-soup","name":"Carrot soup","description":"A soup",
+        "recipeServings":4,"recipeYieldQuantity":4,"recipeYield":"4 servings","nutrition":{"calories":"100"},
+        "rating":5,"image":"abc","tags":[{"id":"tag"}],"recipeCategory":[],"tools":[],
+        "recipeIngredient":[{"referenceId":"ingredient-1","quantity":250,"food":{"id":FOOD_ID,"name":"Carrot"},
+            "unit":{"id":"g","name":"gram"},"note":"chopped","originalText":"250 g carrots","title":""}],
+        "recipeInstructions":[{"id":"step1","text":"Cook for 10 minutes.","ingredientReferences":[{"referenceId":"ingredient-1"}]}],
+        "notes":[{"id":"note1","title":"Tip","text":"Serve warm."}]}
+TRANS={"name":"Morotssoppa","description":"En soppa","recipeYield":"4 portioner",
+       "recipeIngredient/0/note":"hackad","recipeIngredient/0/originalText":"250 g morötter",
+       "recipeInstructions/0/text":"Koka i 10 minuter.","notes/0/title":"Tips","notes/0/text":"Servera varm."}
+
+
+BRIEF_DRAFT = {
+    "name": "Lemon soup", "description": "Lentils with lemon.", "recipeYield": "4 servings",
+    "recipeIngredient": ["1 cup lentils", "1 lemon"],
+    "recipeInstructions": ["Simmer the lentils.", "Add lemon juice."],
+}
+
+
+class Mealie:
+    base = "https://mealie.example"
+
+    def __init__(self):
+        other = {**copy.deepcopy(RECIPE), "id": "second", "slug": "lentil-soup", "name": "Lentil soup"}
+        self.recipes = {"carrot-soup": copy.deepcopy(RECIPE), "lentil-soup": other}
+        self.writes = []
+        self.fail_write = False
+
+    def items(self, kind):
+        assert kind == "recipes"
+        return iter(copy.deepcopy(list(self.recipes.values())))
+
+    def get(self, kind, slug):
+        assert kind == "recipes"
+        return copy.deepcopy(self.recipes[slug])
+
+    def path(self, kind, slug):
+        return f"/api/{kind}/{slug}"
+
+    def call(self, method, path, body):
+        self.writes.append((method, path, copy.deepcopy(body)))
+        if self.fail_write:
+            raise RuntimeError("Connection lost")
+        if method == "POST":
+            self.recipes["lemon-soup"] = {
+                **copy.deepcopy(BRIEF_DRAFT), "slug": "lemon-soup", "id": "new-recipe",
+            }
+            return "lemon-soup"
+        slug = path.rsplit("/", 1)[-1]
+        recipe = self.recipes[slug]
+        recipe.update(copy.deepcopy(body))
+        for row in recipe["recipeIngredient"]:
+            row["display"] = "server-generated display"
+        if recipe["name"] == "Morotssoppa" and slug == "carrot-soup":
+            recipe["slug"] = "morotssoppa"
+            self.recipes[recipe["slug"]] = self.recipes.pop(slug)
+        return copy.deepcopy(recipe)
+
+
+class CoordinatorTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.workdir = temp.name
+        self.api = Mealie()
+        old_umask = os.umask(0o077)
+        self.addCleanup(os.umask, old_umask)
+
+    def run_cli(self, *args, status=0):
+        with patch.object(cli, "Mealie", return_value=self.api), \
+                redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as error:
+            result = cli.main(list(args))
+        self.assertEqual(result, status, error.getvalue())
+        return output.getvalue(), error.getvalue()
+
+    def plan(self, *args):
+        output, _ = self.run_cli(*args, "--workdir", self.workdir)
+        return Path(output.split("Plan saved to ")[-1].strip())
+
+    def test_search_and_batch_translation_preflight(self):
+        output, _ = self.run_cli("list", "--search", "CARROT")
+        self.assertIn("carrot-soup", output)
+        self.assertNotIn("lentil-soup", output)
+
+        with patch.object(recipe_ai, "translate", return_value=(TRANS, {})) as ai:
+            plan = self.plan("translate", "carrot-soup", RECIPE["id"], "second", "--language", "German")
+        self.assertEqual(ai.call_count, 2)
+        self.assertEqual(ai.call_args.args[-1], "German")
+        self.run_cli("show", str(plan))
+        self.run_cli("apply", str(plan))
+        self.api.recipes["lentil-soup"]["description"] = "Edited after planning"
+        self.run_cli("apply", str(plan), "--execute", status=1)
+        self.assertEqual(self.api.writes, [])
+        self.api.recipes["lentil-soup"]["description"] = RECIPE["description"]
+        self.run_cli("apply", str(plan), "--execute")
+        self.assertEqual(len(self.api.writes), 2)
+        self.assertEqual(self.api.recipes["morotssoppa"]["id"], RECIPE["id"])
+
+    def test_description_and_ingredient_edits(self):
+        plan = self.plan("description", "carrot-soup", "--text", "Ginger and carrot soup.")
+        self.run_cli("apply", str(plan), "--execute")
+        self.assertEqual(self.api.writes[0][2], {"description": "Ginger and carrot soup."})
+        plan = self.plan("ingredients", "carrot-soup", "--quantity", "1=300",
+                         "--note", "1=peeled", "--append", "1 pinch of black pepper")
+        self.run_cli("apply", str(plan), "--execute")
+        current = self.api.recipes["carrot-soup"]
+        existing, appended = current["recipeIngredient"]
+        original = RECIPE["recipeIngredient"][0]
+        self.assertEqual(existing["quantity"], 300)
+        self.assertEqual(existing["note"], "peeled")
+        for key in ("food", "unit", "referenceId"):
+            self.assertEqual(existing[key], original[key])
+        self.assertEqual(current["recipeInstructions"], RECIPE["recipeInstructions"])
+        self.assertEqual(appended["originalText"], "1 pinch of black pepper")
+        output, _ = self.run_cli("ingredients", "carrot-soup")
+        self.assertIn("2\t", output)
+        plan = self.plan("ingredients", "carrot-soup", "--set", "2=2 pinches of black pepper")
+        self.run_cli("apply", str(plan), "--execute")
+        self.assertEqual(current["recipeIngredient"][1]["note"], "2 pinches of black pepper")
+
+    def test_translation_sends_language_with_recipe_text(self):
+        reply = {"choices": [{"finish_reason": "stop", "message": {"content": '{"name": "Suppe"}'}}]}
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "dummy"}), \
+                patch.object(recipe_ai, "request", return_value=reply) as request:
+            translated, _ = recipe_ai.translate({"name": "Soup"}, "German")
+        self.assertEqual(translated, {"name": "Suppe"})
+        message = request.call_args.args[4]["messages"][1]
+        self.assertEqual(json.loads(message["content"]), {"targetLanguage": "German", "text": {"name": "Soup"}})
+
+    def test_translation_rejects_changed_amounts_extra_fields_and_links(self):
+        for changed in (
+            {**TRANS, "recipeInstructions/0/text": "Koka i 20 minuter."},
+            {**TRANS, "extra": "unexpected"},
+            {**TRANS, "description": "En soppa https://example.com"},
+        ):
+            with self.subTest(changed=changed), patch.object(recipe_ai, "translate", return_value=(changed, {})):
+                self.run_cli("translate", "carrot-soup", "--workdir", self.workdir, status=1)
+        self.assertEqual(list(Path(self.workdir).iterdir()), [])
+        self.assertEqual(self.api.writes, [])
+
+    def test_description_rewrite_uses_recipe_text(self):
+        description = "En morotssoppa som serveras varm."
+        with patch.object(recipe_ai, "generate_json", return_value=({"description": description}, {})) as ai:
+            plan = self.plan("description", "carrot-soup", "--rewrite")
+        _, data = ai.call_args.args
+        self.assertEqual(data["ingredients"][0]["food"], "Carrot")
+        self.assertNotIn("id", data)
+        self.run_cli("apply", str(plan), "--execute")
+        self.assertEqual(self.api.writes[0][2], {"description": description})
+
+    def test_prompt_and_url_import_contracts(self):
+        with patch.object(recipe_ai, "generate_json", return_value=(BRIEF_DRAFT, {})):
+            prompt_plan = self.plan("add", "--prompt", "Lemon soup for four")
+        self.run_cli("apply", str(prompt_plan))
+        self.assertEqual(self.api.writes, [])
+        self.run_cli("apply", str(prompt_plan), "--execute")
+        self.run_cli("apply", str(prompt_plan), "--execute")
+        method, path, body = self.api.writes[0]
+        self.assertEqual(len(self.api.writes), 1)
+        self.assertEqual((method, path), ("POST", "/api/recipes/create/html-or-json"))
+        schema = json.loads(body["data"])
+        self.assertEqual(schema["@type"], "Recipe")
+        self.assertEqual(schema["recipeInstructions"][0], {"@type": "HowToStep", "text": "Simmer the lentils."})
+        self.assertFalse(body["includeTags"])
+
+        url = "https://example.com/recipes/lemon-soup"
+        url_plan = self.plan("add", "--url", url)
+        self.run_cli("apply", str(url_plan), "--execute")
+        self.assertEqual(self.api.writes[1], ("POST", "/api/recipes/create/url", {
+            "url": url, "includeTags": False, "includeCategories": False,
+        }))
+
+    def test_uncertain_import_is_not_retried(self):
+        plan = self.plan("add", "--url", "https://example.com/recipes/lemon-soup")
+        self.api.fail_write = True
+        self.run_cli("apply", str(plan), "--execute", status=1)
+        self.assertEqual(storage.read(plan)["jobs"][0]["status"], "needs-review")
+        self.api.fail_write = False
+        self.run_cli("apply", str(plan), "--execute", status=1)
+        self.assertEqual(len(self.api.writes), 1)

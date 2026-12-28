@@ -1,0 +1,119 @@
+"""Command-line entry point for Mealie Coordinator."""
+import argparse
+import fcntl
+import os
+import sys
+from pathlib import Path
+
+from . import assistant, recipes
+from .client import Mealie
+from .config import load_env
+from .storage import read
+
+def parse_args(argv):
+    parser = argparse.ArgumentParser(prog="mealie-coordinator", description="Ask about your Mealie library or plan recipe changes.")
+    parser.add_argument("--env-file", type=Path, help="Load settings from this file instead of .env")
+    commands = parser.add_subparsers(dest="command")
+    commands.add_parser("chat", help="Start a conversation about the connected recipe library")
+    ask = commands.add_parser("ask", help="Ask one question about your recipe library")
+    ask.add_argument("question", nargs="+", help="Question to answer using Mealie")
+
+    def plan_command(name, help_text):
+        command = commands.add_parser(name, help=help_text)
+        command.add_argument("--workdir", type=Path, default=recipes.PLAN_DIR, help="Directory for plan files")
+        return command
+
+    listing = commands.add_parser("list", help="List recipe slugs, names, and IDs")
+    listing.add_argument("--search", default="", help="Find a name, slug, or ID containing this text")
+
+    translate = plan_command("translate", "Plan translation for one or more recipes")
+    translate.add_argument("recipes", nargs="*", metavar="RECIPE", help="Recipe slugs or UUIDs")
+    translate.add_argument("--all", action="store_true", help="Select every visible recipe")
+    translate.add_argument("--language", default="Swedish", help="Target language (default Swedish)")
+
+    description = plan_command("description", "Plan a description update")
+    description.add_argument("recipes", nargs="+", metavar="RECIPE", help="Recipe slugs or UUIDs")
+    mode = description.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--text", help="Set the description directly")
+    mode.add_argument("--rewrite", action="store_true", help="Draft a Swedish description with OpenAI")
+
+    ingredients = plan_command("ingredients", "List ingredient rows or plan ingredient edits")
+    ingredients.add_argument("recipe", help="Recipe slug or UUID")
+    ingredients.add_argument("--set", dest="set_text", action="append", type=recipes.row_value,
+                             default=[], metavar="ROW=TEXT", help="Replace a free-text row")
+    ingredients.add_argument("--note", action="append", type=recipes.row_value, default=[],
+                             metavar="ROW=TEXT", help="Set a row's note")
+    ingredients.add_argument("--quantity", action="append", type=recipes.row_value, default=[],
+                             metavar="ROW=NUMBER", help="Set a structured row's quantity")
+    ingredients.add_argument("--append", action="append", default=[], metavar="TEXT",
+                             help="Append a free-text ingredient")
+
+    add = plan_command("add", "Plan a new recipe from a URL or text brief")
+    source = add.add_mutually_exclusive_group(required=True)
+    source.add_argument("--url", help="Import a recipe webpage through Mealie")
+    source.add_argument("--prompt", help="Draft a recipe with OpenAI")
+    add.add_argument("--language", help="Language for a recipe drafted from a prompt")
+
+    review = commands.add_parser("show", help="Show a saved plan without connecting to Mealie")
+    review.add_argument("plan", type=Path)
+    write = commands.add_parser("apply", help="Check a plan against Mealie")
+    write.add_argument("plan", type=Path)
+    write.add_argument("--execute", action="store_true", help="Write the reviewed plan to Mealie")
+
+    args = parser.parse_args(argv)
+    if args.command == "translate" and bool(args.recipes) == args.all:
+        translate.error("provide recipe slugs or UUIDs, or use --all")
+    if args.command == "translate" and not args.language.strip():
+        translate.error("--language requires a language name")
+    if args.command == "add" and args.language is not None and args.prompt is None:
+        add.error("--language is for --prompt")
+    return args
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    os.umask(0o077)
+    try:
+        load_env(args.env_file)
+        if args.command == "show":
+            recipes.show(read(args.plan))
+            return 0
+        api = Mealie()
+        if args.command in (None, "chat"):
+            assistant.interactive(assistant.Session(api))
+        elif args.command == "ask":
+            answer = assistant.Session(api).ask(" ".join(args.question))
+            print(assistant.printable(answer))
+        elif args.command == "list":
+            for item in api.items("recipes"):
+                columns = [item["slug"], item["name"], item["id"]]
+                if any(args.search.casefold() in column.casefold() for column in columns):
+                    print("\t".join(columns))
+        elif args.command == "apply":
+            # Lock the directory so atomic journal replacement cannot release the lock.
+            path = args.plan.resolve()
+            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                recipes.apply(api, path, read(path), args.execute)
+            finally:
+                os.close(directory)
+        else:
+            if args.command == "ingredients":
+                args.recipes = [args.recipe]
+                if not (args.set_text or args.note or args.quantity or args.append):
+                    recipe = recipes.get_recipe(api, recipes.select_recipes(api, args.recipes)[0])
+                    for index, row in enumerate(recipe.get("recipeIngredient") or [], 1):
+                        label = row.get("display") or row.get("originalText") or row.get("note")
+                        print(f"{index}\t{label or row.get('title') or '(blank)'}")
+                    return 0
+            path, plan = recipes.make_plan(api, args)
+            recipes.show(plan)
+            print(f"Plan saved to {path}")
+        return 0
+    except BlockingIOError:
+        print("ERROR: Another process is applying a plan in this directory", file=sys.stderr)
+        return 1
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError, IndexError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1

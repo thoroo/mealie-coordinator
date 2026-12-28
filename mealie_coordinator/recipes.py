@@ -1,0 +1,307 @@
+"""Recipe selection, planning, and application."""
+import argparse
+import copy
+import difflib
+import json
+import math
+import sys
+from pathlib import Path
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+from . import recipe_ai
+from .recipe_content import recipe_content
+from .storage import save
+
+PLAN_DIR = Path("coordinator-data")
+DRAFT_PROMPT = """Write a practical recipe based on the user's brief. Respect the
+specified ingredients, quantities, servings, and dietary preferences. Fill in
+missing cooking details. Write in the requested language or the brief's language.
+Return a JSON object with exactly name, description, recipeYield (text such as
+'4 servings'), recipeIngredient (a list of ingredient lines with amounts), and
+recipeInstructions (a list of complete cooking steps in order). The three other
+values must be strings. Do not include an image, a source URL or nutrition claims."""
+DRAFT_TEXT = ("name", "description", "recipeYield")
+DRAFT_LISTS = ("recipeIngredient", "recipeInstructions")
+CREATE_ENDPOINTS = {
+    "url": "/api/recipes/create/url",
+    "prompt": "/api/recipes/create/html-or-json",
+}
+UPDATE_FIELDS = {
+    "translate": set(recipe_ai.RECIPE_FIELDS) | {"slug"},
+    "description": {"description"},
+    "ingredients": {"recipeIngredient"},
+}
+
+
+def nonblank(value):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("Expected non-empty text")
+    return value.strip()
+
+
+def recipe_url(value):
+    value = nonblank(value)
+    parsed = urlsplit(value)
+    if (parsed.scheme not in ("http", "https") or not parsed.hostname
+            or parsed.username is not None or any(c.isspace() for c in value)):
+        raise ValueError("Use an HTTP(S) recipe URL without embedded credentials")
+    # Accessing port also validates it, when present.
+    if parsed.port == 0:
+        raise ValueError("Invalid recipe URL port")
+    return value
+
+
+def validate_draft(value):
+    if not isinstance(value, dict) or set(value) != set(DRAFT_TEXT + DRAFT_LISTS):
+        raise ValueError("Draft must contain name, description, yield, ingredients, and instructions")
+    result = {key: nonblank(value[key]) for key in DRAFT_TEXT}
+    for key in DRAFT_LISTS:
+        if not isinstance(value[key], list) or not value[key]:
+            raise ValueError(f"{key} must be a non-empty list")
+        result[key] = [nonblank(line) for line in value[key]]
+    return result
+
+
+def import_body(source, proposal):
+    options = {"includeTags": False, "includeCategories": False}
+    if source == "url":
+        return {**options, "url": recipe_url(proposal)}
+    schema = {"@context": "https://schema.org", "@type": "Recipe", **validate_draft(proposal)}
+    schema["recipeInstructions"] = [
+        {"@type": "HowToStep", "text": line} for line in schema["recipeInstructions"]
+    ]
+    return {**options, "data": json.dumps(schema, ensure_ascii=False)}
+
+
+def select_recipes(api, selectors, every=False):
+    inventory = list(api.items("recipes"))
+    if every:
+        return inventory
+    lookup = {str(item[key]): item for item in inventory for key in ("id", "slug")}
+    missing = [selector for selector in selectors if selector not in lookup]
+    if missing:
+        raise ValueError(f"Recipe not found: {', '.join(missing)}")
+    selected = {lookup[selector]["id"]: lookup[selector] for selector in selectors}
+    return list(selected.values())
+
+
+def get_recipe(api, item):
+    recipe = api.get("recipes", item["slug"])
+    if recipe.get("id") != item["id"]:
+        raise RuntimeError(f"Recipe ID mismatch for {item['slug']}")
+    return recipe
+
+
+def row_value(value):
+    index, separator, text = value.partition("=")
+    if not separator or not index.isascii() or not index.isdecimal() or int(index) < 1:
+        raise argparse.ArgumentTypeError("Use a one-based ingredient row, for example 2=value")
+    return int(index) - 1, text.strip()
+
+
+def ingredient_rows(recipe, args):
+    rows = copy.deepcopy(recipe.get("recipeIngredient") or [])
+    for field, edits in (("text", args.set_text), ("note", args.note), ("quantity", args.quantity)):
+        for index, value in edits:
+            if index >= len(rows):
+                raise ValueError(f"Ingredient row {index + 1} does not exist")
+            row = rows[index]
+            linked = any(row.get(key) for key in ("food", "unit", "referencedRecipe"))
+            if field == "text":
+                if linked or row.get("quantity"):
+                    raise ValueError(f"Row {index + 1} is structured. Use --note or --quantity")
+                line = nonblank(value)
+                row.update(note=line, originalText=line)
+            elif field == "quantity":
+                if not linked:
+                    raise ValueError(f"Row {index + 1} is free text. Use --set")
+                quantity = float(value)
+                if not math.isfinite(quantity) or quantity < 0 or round(quantity, 3) != quantity:
+                    raise ValueError("Quantity must be nonnegative with up to three decimal places")
+                row["quantity"] = quantity
+            else:
+                row["note"] = value
+    for value in args.append:
+        line = nonblank(value)
+        rows.append({
+            "referenceId": str(uuid4()), "note": line, "originalText": line,
+            "food": None, "unit": None, "referencedRecipe": None, "quantity": 0,
+        })
+    return rows
+
+
+def propose(recipe, args):
+    if args.command == "translate":
+        fields = recipe_ai.text_slots(recipe)
+        source = {key: value for key, (_, value) in fields.items()}
+        translated, usage = recipe_ai.translate(source, args.language)
+        return recipe_ai.translation_patch(recipe, fields, translated), usage
+
+    if args.command == "description":
+        if args.text is not None:
+            value, usage = {"description": args.text}, None
+        else:
+            value, usage = recipe_ai.generate_json(recipe_ai.DESCRIPTION_PROMPT, recipe_content(recipe))
+        changes = {"description": recipe_ai.validate_description(value)}
+    else:
+        changes, usage = {"recipeIngredient": ingredient_rows(recipe, args)}, None
+    return {key: value for key, value in changes.items() if recipe.get(key) != value}, usage
+
+
+def make_plan(api, args):
+    plan = {"version": 1, "server": api.base, "operation": args.command, "jobs": []}
+    if args.command == "add":
+        if args.url is not None:
+            job = {"source": "url", "proposal": recipe_url(args.url)}
+        else:
+            proposal, usage = recipe_ai.generate_json(DRAFT_PROMPT, {
+                "brief": nonblank(args.prompt), "language": args.language,
+            })
+            job = {"source": "prompt", "proposal": validate_draft(proposal), "usage": usage}
+        plan["jobs"].append({**job, "status": "planned"})
+    else:
+        for item in select_recipes(api, args.recipes, getattr(args, "all", False)):
+            recipe = get_recipe(api, item)
+            print(f"Planning {recipe['name']} ({recipe['slug']})", flush=True, file=sys.stderr)
+            changes, usage = propose(recipe, args)
+            plan["jobs"].append({
+                "before": recipe, "changes": changes, "usage": usage, "status": "planned",
+            })
+    if not plan["jobs"]:
+        raise ValueError("No recipes matched")
+    path = args.workdir / f"{args.command}-{uuid4()}.json"
+    save(path, plan)
+    return path, plan
+
+
+def normalized(recipe):
+    """Compare recipe snapshots without values Mealie may regenerate."""
+    result = copy.deepcopy(recipe)
+    for key in ("dateUpdated", "updatedAt", "updated_at", "date_updated"):
+        result.pop(key, None)
+    for ingredient in result.get("recipeIngredient") or []:
+        ingredient.pop("display", None)
+    for step in result.get("recipeInstructions") or []:
+        step.pop("id", None)
+    for key in ("tags", "recipeCategory", "tools"):
+        if isinstance(result.get(key), list):
+            result[key] = sorted(result[key], key=lambda item: item.get("id", ""))
+    return result
+
+
+def show(plan):
+    for job in plan["jobs"]:
+        if plan["operation"] == "add":
+            print(f"Add from {job['source']} [{job['status']}]")
+            print(json.dumps(job["proposal"], ensure_ascii=False, indent=2))
+            if job.get("createdSlug"):
+                print(f"Mealie slug: {job['createdSlug']}")
+            continue
+        before, changes = job["before"], job["changes"]
+        print(f"{before['name']} ({before['slug']}) [{job['status']}]")
+        if not changes:
+            print("  No changes")
+            continue
+        old = {key: before.get(key) for key in changes}
+        new = {**old, **changes}
+        # Ignore display-only values and recipe step IDs in the preview.
+        old = json.dumps(normalized(old), ensure_ascii=False, indent=2, sort_keys=True)
+        new = json.dumps(normalized(new), ensure_ascii=False, indent=2, sort_keys=True)
+        for line in difflib.unified_diff(old.splitlines(), new.splitlines(), "before", "proposed", n=1):
+            print(line)
+
+
+def patch_body(changes):
+    body = copy.deepcopy(changes)
+    for row in body.get("recipeIngredient", []):
+        row.pop("display", None)
+    return body
+
+
+def verify_update(before, body, observed):
+    expected = normalized({**before, **body})
+    actual = normalized(observed)
+    # Mealie can regenerate the slug when a recipe's title changes.
+    if body.get("name", before["name"]) != before["name"]:
+        expected["slug"] = actual.get("slug")
+    old_steps = before.get("recipeInstructions") or []
+    new_ids = [step.get("id") for step in observed.get("recipeInstructions") or []]
+    if old_steps and all(step.get("id") for step in old_steps):
+        if not all(new_ids) or len(set(new_ids)) != len(new_ids):
+            raise RuntimeError(f"Invalid step IDs after updating {before['slug']}")
+    # Appended rows may gain additional default fields from Mealie.
+    previous_count = len(before.get("recipeIngredient") or [])
+    wanted_rows = expected.get("recipeIngredient") or []
+    actual_rows = actual.get("recipeIngredient") or []
+    for index in range(previous_count, min(len(wanted_rows), len(actual_rows))):
+        actual_rows[index] = {key: actual_rows[index].get(key) for key in wanted_rows[index]}
+    changed = [key for key in sorted(expected.keys() | actual.keys()) if expected.get(key) != actual.get(key)]
+    if changed:
+        raise RuntimeError(f"Verification failed for {before['slug']}: {', '.join(changed)}")
+
+
+def apply(api, path, plan, execute):
+    if plan.get("version") != 1 or plan.get("server") != api.base:
+        raise ValueError("Plan version or Mealie server does not match")
+    operation = plan["operation"]
+    jobs = plan["jobs"]
+    if any(job["status"] not in ("planned", "applied", "unchanged") for job in jobs):
+        raise RuntimeError(f"A prior write needs reconciliation in Mealie: {path}")
+
+    pending = [job for job in jobs if job["status"] == "planned"]
+    for job in pending:
+        if operation == "add":
+            import_body(job["source"], job["proposal"])
+        else:
+            before, changes = job["before"], job["changes"]
+            if changes.keys() - UPDATE_FIELDS[operation]:
+                raise ValueError("Unexpected fields in plan")
+            if normalized(get_recipe(api, before)) != normalized(before):
+                raise RuntimeError(f"Recipe changed since planning: {before['slug']}. Make a fresh plan.")
+
+    if not pending or not execute:
+        show(plan)
+        if pending:
+            print("Preview only. Use --execute to write to Mealie.")
+        return
+    for job in pending:
+        if operation != "add":
+            before, changes = job["before"], job["changes"]
+            if not changes:
+                job["status"] = "unchanged"
+                save(path, plan)
+                continue
+            if normalized(get_recipe(api, before)) != normalized(before):
+                raise RuntimeError(f"Recipe changed during apply: {before['slug']}. Make a fresh plan.")
+
+        job["status"] = "writing"
+        save(path, plan)
+        try:
+            if operation == "add":
+                source = job["source"]
+                result = api.call("POST", CREATE_ENDPOINTS[source], import_body(source, job["proposal"]))
+                slug = nonblank(result)
+                job["createdSlug"] = slug
+                save(path, plan)
+                observed = api.get("recipes", slug)
+                job["after"] = observed
+                if (observed.get("slug") != slug or not observed.get("id") or not observed.get("name")
+                        or not observed.get("recipeIngredient") or not observed.get("recipeInstructions")):
+                    raise RuntimeError(f"Imported recipe is incomplete: {slug}")
+            else:
+                body = patch_body(changes)
+                result = api.call("PATCH", api.path("recipes", before["slug"]), body)
+                slug = result.get("slug") if isinstance(result, dict) and result.get("id") == before["id"] else None
+                if not slug and "name" in body:
+                    slug = select_recipes(api, [before["id"]])[0]["slug"]
+                observed = get_recipe(api, {**before, "slug": slug or before["slug"]})
+                job["after"] = observed
+                verify_update(before, body, observed)
+        except Exception as exc:
+            job["status"] = "needs-review"
+            save(path, plan)
+            raise RuntimeError(f"{exc}. Check Mealie and the journal before retrying: {path}") from exc
+        job["status"] = "applied"
+        save(path, plan)
+        print(f"Saved {observed['name']} ({observed['slug']})")
