@@ -34,7 +34,7 @@ def build_screen(session, *, input=None, output=None):
     """Build the application without taking over the terminal yet."""
     transcript = TextArea(text=WELCOME, read_only=True, scrollbar=True, focus_on_click=True)
     composer = TextArea(
-        prompt=[("class:accent", "  You › ")],
+        prompt=[("class:accent", "  > ")],
         height=Dimension(min=1, preferred=3, max=6),
         style="class:composer",
         history=InMemoryHistory(),

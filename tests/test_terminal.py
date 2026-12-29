@@ -94,6 +94,7 @@ class ScreenTests(unittest.IsolatedAsyncioTestCase):
             task = asyncio.create_task(app.run_async())
             try:
                 await asyncio.wait_for(wait_for_text("Mealie Coordinator"), 2)
+                await asyncio.wait_for(wait_for_text("  > "), 2)
                 pipe.send_text("/stat\t\r")
                 await asyncio.wait_for(wait_for_text("Default translation"), 2)
                 pipe.send_text("What soups are there?\r")

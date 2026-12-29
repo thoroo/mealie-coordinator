@@ -86,6 +86,26 @@ class AssistantTests(unittest.TestCase):
         self.assertEqual(progress, ["Waiting for OpenAI…", "Reading your Mealie library…"])
         self.assertEqual(session.history, [])
 
+    def test_recipe_references_use_the_connected_group_and_verified_slugs(self):
+        api = Mealie()
+        reply = "• Carrot soup [recipe:carrot-soup]\n• Lentil soup [recipe:lentil-soup]"
+        replies = [tool_reply("search_recipes", {"query": "carrot"}), answer_reply(reply)]
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "dummy"}), \
+                patch.object(api, "call", return_value={"groupSlug": "test kitchen"}) as profile, \
+                patch.object(assistant.client, "request", side_effect=replies):
+            self.assertEqual(
+                assistant.Session(api).ask("Which carrot soups do I have?"),
+                "• Carrot soup — https://mealie.example/g/test%20kitchen/r/carrot-soup\n• Lentil soup",
+            )
+        profile.assert_called_once_with("GET", "/api/users/self")
+
+    def test_recipe_reference_keeps_a_findable_slug_when_profile_is_unavailable(self):
+        api = Mealie()
+        library = assistant.Library(api)
+        library.detail("carrot-soup")
+        with patch.object(api, "call", side_effect=RuntimeError("Profile unavailable")):
+            self.assertEqual(library.link_recipes("Carrot soup [recipe:carrot-soup]"), "Carrot soup (carrot-soup)")
+
     def test_mealie_get_reports_bounded_connection_and_read_timeouts(self):
         with patch.dict(os.environ, {"MEALIE_URL": "https://mealie.example", "MEALIE_TOKEN": "dummy"}):
             api = assistant.client.Mealie()

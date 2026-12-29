@@ -73,7 +73,7 @@ def plain_chat(session):
     print("Mealie Coordinator · Ask about your recipes. /help for commands.")
     while True:
         try:
-            question = input("mealie> ").strip()
+            question = input("Mealie > ").strip()
         except (EOFError, KeyboardInterrupt):
             print()
             return
