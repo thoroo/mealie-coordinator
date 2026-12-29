@@ -108,5 +108,3 @@ python3 -m mealie_coordinator apply PLAN.json --execute
 ```
 
 `show` works offline. `apply` checks the current state of every recipe in the batch before writing. If a recipe changed after planning, make a fresh plan. Writes run one recipe at a time and are journaled in the plan file. A later failure can leave earlier recipes saved. If a write needs review, check the journal and the live recipe in Mealie before making a new plan. Keep the plan files private. They contain recipe snapshots and results.
-
-Run `python3 -m unittest -v` for the local test suite.
