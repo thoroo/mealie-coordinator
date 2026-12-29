@@ -54,7 +54,9 @@ class Mealie:
     def path(self, kind, slug):
         return f"/api/{kind}/{slug}"
 
-    def call(self, method, path, body):
+    def call(self, method, path, body=None):
+        if method == "GET" and path == "/api/users/self":
+            return {"groupSlug": "home"}
         self.writes.append((method, path, copy.deepcopy(body)))
         if self.fail_write:
             raise RuntimeError("Connection lost")

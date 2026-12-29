@@ -4,15 +4,76 @@ import io
 import json
 import tempfile
 import unittest
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 
-from mealie_coordinator import assistant, terminal
+from mealie_coordinator import assistant, cli, terminal
 from tests.test_coordinator import Mealie
 
 
 class TerminalTests(unittest.TestCase):
+    def test_plain_chat_search_opens_third_result_without_openai(self):
+        api = Mealie()
+        api.recipes["tomatsoppa"] = {"slug": "tomatsoppa", "name": "Tomatsoppa"}
+        api.recipes["tomato-soup"] = {"slug": "tomato-soup", "name": "Tomato soup"}
+        with patch.dict(terminal.os.environ, {"OPENAI_API_KEY": ""}), \
+                patch.object(cli, "Mealie", return_value=api), \
+                patch.object(assistant.client, "request") as request, \
+                patch.object(api, "call", return_value={"groupSlug": "my kitchen"}) as profile, \
+                patch.object(terminal.webbrowser, "open", return_value=True) as browser, \
+                patch("builtins.input", side_effect=["/search soup", "/open 3", "/quit"]), \
+                redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(cli.main(["chat", "--plain"]), 0)
+
+        self.assertIn("1. [Carrot soup](https://mealie.example/g/my%20kitchen/r/carrot-soup)\n"
+                      "2. [Lentil soup](https://mealie.example/g/my%20kitchen/r/lentil-soup)\n"
+                      "3. [Tomato soup](https://mealie.example/g/my%20kitchen/r/tomato-soup)", output.getvalue())
+        self.assertNotIn("Tomatsoppa", output.getvalue())
+        self.assertIn("Opened Tomato soup", output.getvalue())
+        browser.assert_called_once_with("https://mealie.example/g/my%20kitchen/r/tomato-soup")
+        profile.assert_called_once_with("GET", "/api/users/self")
+        request.assert_not_called()
+        self.assertEqual(api.writes, [])
+
+    def test_open_only_uses_the_current_result_list(self):
+        session = assistant.Session(Mealie())
+        with patch.object(terminal.webbrowser, "open") as browser:
+            self.assertIn("first", terminal.command(session, "/open 1").text)
+            terminal.command(session, "/search soup")
+            self.assertIn("Usage", terminal.command(session, "/open two").text)
+            self.assertIn("1 to 2", terminal.command(session, "/open 0").text)
+            self.assertIn("1 to 2", terminal.command(session, "/open 3").text)
+            self.assertIn("No matching recipes", terminal.command(session, "/search pizza").text)
+            self.assertIn("first", terminal.command(session, "/open 1").text)
+            terminal.command(session, "/search soup")
+            terminal.command(session, "/clear")
+            self.assertIn("first", terminal.command(session, "/open 1").text)
+        browser.assert_not_called()
+
+    def test_plain_terminal_hyperlink_uses_only_the_recipe_title_as_label(self):
+        result = terminal.command(assistant.Session(Mealie()), "/search carrot")
+        self.assertIn(
+            "1. \x1b]8;;https://mealie.example/g/home/r/carrot-soup\x1b\\Carrot soup\x1b]8;;\x1b\\",
+            result.plain_text(hyperlinks=True),
+        )
+
+    def test_open_prints_recipe_url_when_browser_is_unavailable(self):
+        session = assistant.Session(Mealie())
+        terminal.command(session, "/search soup")
+        with patch.object(terminal.webbrowser, "open", return_value=False):
+            result = terminal.command(session, "/open 2")
+        self.assertIn("https://mealie.example/g/home/r/lentil-soup", result.text)
+
+    def test_search_displays_results_when_mealie_profile_is_temporarily_unavailable(self):
+        session = assistant.Session(Mealie())
+        with patch.object(session.api, "call", side_effect=[RuntimeError("Profile unavailable"), {"groupSlug": "home"}]), \
+                patch.object(terminal.webbrowser, "open", return_value=True) as browser:
+            result = terminal.command(session, "/search soup")
+            self.assertIn("1. Carrot soup (carrot-soup)", result.text)
+            self.assertIn("Opened Carrot soup", terminal.command(session, "/open 1").text)
+        browser.assert_called_once_with("https://mealie.example/g/home/r/carrot-soup")
+
     def test_missing_screen_dependency_explains_plain_fallback(self):
         session = assistant.Session(Mealie())
         with patch.object(terminal.sys.stdin, "isatty", return_value=True), \
@@ -71,6 +132,7 @@ class ScreenTests(unittest.IsolatedAsyncioTestCase):
     async def test_full_screen_renders_and_accepts_a_question(self):
         from prompt_toolkit.data_structures import Size
         from prompt_toolkit.input import create_pipe_input
+        from prompt_toolkit.layout.controls import BufferControl
         from prompt_toolkit.output.vt100 import Vt100_Output
 
         from mealie_coordinator.screen import build_screen
@@ -89,17 +151,44 @@ class ScreenTests(unittest.IsolatedAsyncioTestCase):
             while text not in rendered.getvalue():
                 await asyncio.sleep(0.01)
 
-        with patch.object(session, "ask", side_effect=answer) as ask, create_pipe_input() as pipe:
+        async def wait_for_transcript(text):
+            while text not in transcript.text:
+                await asyncio.sleep(0.01)
+
+        with patch.object(session, "ask", side_effect=answer) as ask, \
+                patch.object(session.api, "call", return_value={"groupSlug": "home"}), \
+                patch.object(terminal.webbrowser, "open", return_value=True) as browser, \
+                create_pipe_input() as pipe:
             app = build_screen(session, input=pipe, output=output)
+            transcript_window = next(
+                window for window in app.layout.find_all_windows()
+                if isinstance(window.content, BufferControl) and window.content.buffer.read_only()
+            )
+            transcript = transcript_window.content.buffer
             task = asyncio.create_task(app.run_async())
             try:
                 await asyncio.wait_for(wait_for_text("Mealie Coordinator"), 2)
                 await asyncio.wait_for(wait_for_text("  > "), 2)
                 pipe.send_text("/stat\t\r")
                 await asyncio.wait_for(wait_for_text("Default translation"), 2)
+                pipe.send_text("/sear\t soup\r")
+                await asyncio.wait_for(wait_for_transcript("2. Lentil soup"), 2)
+                await asyncio.wait_for(wait_for_text("Carrot soup"), 2)
+                self.assertNotIn("https://", transcript.text)
+                row = transcript.document.lines.index("1. Carrot soup")
+                y, x = transcript_window.render_info._rowcol_to_yx[row, 3]
+                pipe.send_text(f"\x1b[<0;{x + 1};{y + 1}M\x1b[<0;{x + 1};{y + 1}m")
+                await asyncio.wait_for(wait_for_transcript("Opened Carrot soup"), 2)
+                pipe.send_text("/open 2\r")
+                await asyncio.wait_for(wait_for_transcript("Opened Lentil soup"), 2)
+                self.assertEqual(browser.call_args_list, [
+                    call("https://mealie.example/g/home/r/carrot-soup"),
+                    call("https://mealie.example/g/home/r/lentil-soup"),
+                ])
+                ask.assert_not_called()
                 pipe.send_text("What soups are there?\r")
                 await asyncio.wait_for(started.wait(), 2)
-                await asyncio.wait_for(wait_for_text("Two soups in your library."), 2)
+                await asyncio.wait_for(wait_for_transcript("Two soups in your library."), 2)
                 ask.assert_called_once()
                 self.assertEqual(ask.call_args.args, ("What soups are there?",))
                 self.assertTrue(callable(ask.call_args.kwargs["progress"]))

@@ -14,6 +14,19 @@ def fail(message):
     raise RuntimeError(message)
 
 
+def recipe_group_slug(api):
+    profile = api.call("GET", "/api/users/self")
+    return profile.get("groupSlug") if isinstance(profile, dict) else None
+
+
+def recipe_url(base, group, slug):
+    segments = (group, slug)
+    if any(not isinstance(segment, str) or not segment or segment in {".", ".."} for segment in segments):
+        return None
+    group, slug = (urllib.parse.quote(segment, safe="") for segment in segments)
+    return f"{base.rstrip('/')}/g/{group}/r/{slug}"
+
+
 def request(base, token, method, path, body=None, timeout=REQUEST_TIMEOUT, query=None):
     url = base.rstrip("/") + path
     if query:

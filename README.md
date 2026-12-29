@@ -35,7 +35,7 @@ On Windows, keep the project and any plan files in a folder your account control
 
 ### Configure and run
 
-Set `MEALIE_URL` to the server's base URL without the `/api` suffix. Create `MEALIE_TOKEN` under **User Settings → API Tokens** in Mealie. Set `OPENAI_API_KEY` and an `OPENAI_MODEL` available to your API account that supports function calling and JSON mode. Those two settings are used for chat, translation, AI description rewrites, and prompt-based drafts.
+Set `MEALIE_URL` to the server's base URL without the `/api` suffix. Create `MEALIE_TOKEN` under **User Settings → API Tokens** in Mealie. For natural-language chat, translation, AI description rewrites, and prompt-based drafts, set `OPENAI_API_KEY` and an `OPENAI_MODEL` available to your API account that supports function calling and JSON mode.
 
 The CLI reads `.env` from the directory where you run it. Set `--env-file /path/to/settings.env` before a subcommand to choose another file. Exported shell variables take precedence. Values can be quoted, and variable references are treated literally.
 
@@ -52,25 +52,29 @@ python3 -m mealie_coordinator ask "What soups are in my collection?"
 
 Ask follow-ups in the same session, such as “Which of those use lentils?” Press Enter to send, Alt+Enter to add a line, and Tab to complete slash commands. Use Page Up and Page Down to scroll the transcript.
 
+Use `/search soup` to find recipes with just your Mealie credentials. Search checks names, slugs, descriptions, tags, and categories and displays up to 15 matches. Click a recipe title in full-screen chat to open it. Plain chat shows linked titles on terminals that support hyperlinks. Type `/open 3` to open the third recipe from the latest search in your browser.
+
 | Command | Action |
 | --- | --- |
+| `/search QUERY` | Find matching recipes and display linked titles |
+| `/open NUMBER` | Open a result from the latest search in your browser |
 | `/status` | Show the Mealie host and translation default |
 | `/review PATH` | Preview a saved plan |
 | `/clear` | Reset the conversation |
 | `/help` | List commands |
 | `/quit` | Exit the session |
 
-Chat reads recipe summaries and details from Mealie and sends relevant results to OpenAI. Recipe changes use the plan and apply commands below. [OpenAI function calling guide](https://developers.openai.com/api/docs/guides/function-calling)
+Natural-language chat reads recipe summaries and details from Mealie and sends relevant results to OpenAI. Recipe changes use the plan and apply commands below. [OpenAI function calling guide](https://developers.openai.com/api/docs/guides/function-calling)
 
 ## Recipes
 
-Find a slug or UUID with `python3 -m mealie_coordinator list --search soup`. Translation detects the source language by default. Set `MEALIE_DEFAULT_TRANSLATION_LANGUAGE` in `.env` if you want a default target. If the target is missing, the CLI warns and exits without creating a plan. Explicit arguments take precedence over languages in a prompt, which take precedence over the configured default. A prompt sets languages for the whole plan. Translation preserves quantities, units, and shared food links. Use `--all` to select the entire visible collection.
+Find a slug or UUID with `python3 -m mealie_coordinator list --search soup`. Translation detects the source language by default. To use English as your default target, set `MEALIE_DEFAULT_TRANSLATION_LANGUAGE=English` in `.env`. If the target is missing, the CLI warns and exits without creating a plan. Explicit arguments take precedence over languages in a prompt, which take precedence over the configured default. A prompt sets languages for the whole plan. Translation preserves quantities, units, and shared food links. Use `--all` to select the entire visible collection.
 
 ```bash
 python3 -m mealie_coordinator translate carrot-soup
-python3 -m mealie_coordinator translate carrot-soup lentil-stew --target-language German
-python3 -m mealie_coordinator translate carrot-soup --source-language English --language French
-python3 -m mealie_coordinator translate carrot-soup --prompt 'Translate from English into Italian'
+python3 -m mealie_coordinator translate carrot-soup lentil-stew --target-language English
+python3 -m mealie_coordinator translate carrot-soup --source-language auto --language English
+python3 -m mealie_coordinator translate carrot-soup --prompt 'Translate into English'
 ```
 
 `--language` is an alias for `--target-language`. Use `--source-language auto` to explicitly request source detection.
@@ -80,7 +84,7 @@ python3 -m mealie_coordinator description carrot-soup --text 'A creamy carrot so
 python3 -m mealie_coordinator description carrot-soup lentil-stew --rewrite
 ```
 
-`--rewrite` drafts a Swedish description from each recipe's ingredients and instructions. Display ingredient row numbers before editing. `--set` replaces a free-text line, `--note` edits a note, `--quantity` edits a structured amount in its current unit, and `--append` adds a free-text line. You can combine ingredient edits in one plan.
+`--rewrite` drafts a description from each recipe's ingredients and instructions. Display ingredient row numbers before editing. `--set` replaces a free-text line, `--note` edits a note, `--quantity` edits a structured amount in its current unit, and `--append` adds a free-text line. You can combine ingredient edits in one plan.
 
 ```bash
 python3 -m mealie_coordinator ingredients carrot-soup
@@ -94,7 +98,7 @@ URL imports use Mealie's native recipe scraper. The URL plan shows the source, a
 
 ```bash
 python3 -m mealie_coordinator add --url 'https://example.com/recipes/lentil-soup'
-python3 -m mealie_coordinator add --prompt 'A 25-minute red lentil soup for four with lemon and spinach' --language Swedish
+python3 -m mealie_coordinator add --prompt 'A 25-minute red lentil soup for four with lemon and spinach' --language English
 ```
 
 ## Review and apply

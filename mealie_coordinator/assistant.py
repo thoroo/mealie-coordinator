@@ -2,7 +2,6 @@
 import json
 import os
 import re
-from urllib.parse import quote
 
 from . import client
 from .config import model_name
@@ -128,8 +127,7 @@ class Library:
         group = None
         if slugs:
             try:
-                profile = self.api.call("GET", "/api/users/self")
-                group = profile.get("groupSlug") if isinstance(profile, dict) else None
+                group = client.recipe_group_slug(self.api)
             except (OSError, RuntimeError):
                 # The answer is still useful if the account profile is unavailable.
                 pass
@@ -138,10 +136,8 @@ class Library:
             slug = match[1]
             if slug not in slugs:
                 return ""
-            if not isinstance(group, str) or not group or group in {".", ".."} or slug in {".", ".."}:
-                return f" ({slug})"
-            path = f"/g/{quote(group, safe='')}/r/{quote(slug, safe='')}"
-            return f" — {self.api.base.rstrip('/')}{path}"
+            url = client.recipe_url(self.api.base, group, slug)
+            return f" — {url}" if url else f" ({slug})"
 
         return RECIPE_REFERENCE.sub(link, answer)
 
@@ -165,6 +161,7 @@ class Session:
     def __init__(self, api):
         self.api = api
         self.history = []
+        self.search_results = []
         self.model = model_name()
 
     def ask(self, question, *, progress=None):
