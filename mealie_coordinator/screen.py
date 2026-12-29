@@ -42,7 +42,7 @@ def build_screen(session, *, input=None, output=None):
         complete_while_typing=False,
     )
     keys = KeyBindings()
-    busy = False
+    activity = None
 
     def append(label, text):
         current = transcript.text
@@ -50,8 +50,8 @@ def build_screen(session, *, input=None, output=None):
         transcript.buffer.set_document(Document(updated, len(updated)), bypass_readonly=True)
 
     def footer():
-        if busy:
-            return "  Looking up recipes…"
+        if activity:
+            return f"  {activity}"
         return "  Enter send  ·  Alt+Enter newline  ·  Tab commands  ·  PgUp/PgDn scroll  ·  Ctrl+D exit"
 
     def header():
@@ -61,22 +61,27 @@ def build_screen(session, *, input=None, output=None):
         ]
 
     def finish(label, text):
-        nonlocal busy
-        busy = False
         append(label, text)
+        set_activity(None)
+
+    def set_activity(message):
+        nonlocal activity
+        activity = message
         app.invalidate()
 
     def ask(question, loop):
+        def post(callback, *args):
+            try:
+                loop.call_soon_threadsafe(callback, *args)
+            except RuntimeError:
+                # The terminal may have closed while the read was in flight.
+                pass
+
         try:
-            answer = session.ask(question)
-            label = "Mealie"
+            answer = session.ask(question, progress=lambda message: post(set_activity, message))
+            post(finish, "Mealie", answer)
         except CHAT_ERRORS as exc:
-            label, answer = "Error", str(exc)
-        try:
-            loop.call_soon_threadsafe(finish, label, answer)
-        except RuntimeError:
-            # The person can exit the terminal while a read is in flight.
-            pass
+            post(finish, "Error", str(exc))
 
     @keys.add("enter")
     def submit(event):
@@ -87,7 +92,7 @@ def build_screen(session, *, input=None, output=None):
         if question in {"/quit", "/exit"}:
             event.app.exit()
             return
-        if not question or busy:
+        if not question or activity:
             return
         composer.buffer.append_to_history()
         composer.buffer.reset()
@@ -103,8 +108,7 @@ def build_screen(session, *, input=None, output=None):
         start_question(question)
 
     def start_question(question):
-        nonlocal busy
-        busy = True
+        set_activity("Waiting for OpenAI…")
         append("You", question)
         Thread(target=ask, args=(question, asyncio.get_running_loop()), daemon=True).start()
 
@@ -154,7 +158,7 @@ def build_screen(session, *, input=None, output=None):
         bar(header, "header"),
         Window(height=1),
         transcript,
-        bar(lambda: "  Recipe question" + ("  ·  waiting for reply" if busy else ""), "header"),
+        bar("  Recipe question", "header"),
         composer,
         bar(footer, "footer"),
     ])

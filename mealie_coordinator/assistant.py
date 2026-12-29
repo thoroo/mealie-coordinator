@@ -21,6 +21,7 @@ Reply in the user's language."""
 PAGE_SIZE = 15
 MAX_ROUNDS = 8
 HISTORY_TURNS = 8
+CHAT_TIMEOUT = 35
 
 
 def tool(name, description, properties, required):
@@ -122,8 +123,8 @@ class Library:
                 return self.detail(values["recipe"])
         except (ValueError, TypeError):
             return {"error": "Invalid Mealie tool arguments."}
-        except (OSError, RuntimeError, KeyError):
-            return {"error": "Mealie could not complete this read."}
+        except (OSError, RuntimeError, KeyError) as exc:
+            raise RuntimeError(f"Could not read the Mealie library. {exc}") from exc
         return {"error": "Unknown Mealie tool or invalid arguments."}
 
 
@@ -133,7 +134,7 @@ class Session:
         self.history = []
         self.model = model_name()
 
-    def ask(self, question):
+    def ask(self, question, *, progress=None):
         key = os.getenv("OPENAI_API_KEY")
         if not key:
             raise RuntimeError("Set OPENAI_API_KEY to ask questions about Mealie.")
@@ -141,11 +142,13 @@ class Session:
         messages = [{"role": "system", "content": SYSTEM_PROMPT}, *self.history, user]
         library = Library(self.api)
         for _ in range(MAX_ROUNDS):
+            if progress is not None:
+                progress("Waiting for OpenAI…")
             reply = client.request(
                 "https://api.openai.com/v1", key, "POST", "/chat/completions",
                 {"model": self.model, "messages": messages, "tools": TOOLS,
                  "store": False, "parallel_tool_calls": False, "max_completion_tokens": 4000},
-                timeout=300,
+                timeout=CHAT_TIMEOUT,
             )
             choice = reply["choices"][0]
             message = choice["message"]
@@ -161,6 +164,8 @@ class Session:
                 raise RuntimeError("OpenAI returned an incomplete or unsupported reply.")
             messages.append({"role": "assistant", "content": message.get("content"), "tool_calls": calls})
             call = calls[0]
+            if progress is not None:
+                progress("Reading your Mealie library…")
             result = library.call(call["function"]["name"], call["function"]["arguments"])
             messages.append({
                 "role": "tool", "tool_call_id": call["id"],

@@ -59,7 +59,7 @@ class ScreenTests(unittest.IsolatedAsyncioTestCase):
         started = asyncio.Event()
         loop = asyncio.get_running_loop()
 
-        def answer(question):
+        def answer(question, *, progress):
             loop.call_soon_threadsafe(started.set)
             return f"Two soups in your library. Asked: {question}"
 
@@ -77,7 +77,9 @@ class ScreenTests(unittest.IsolatedAsyncioTestCase):
                 pipe.send_text("What soups are there?\r")
                 await asyncio.wait_for(started.wait(), 2)
                 await asyncio.wait_for(wait_for_text("Two soups in your library."), 2)
-                ask.assert_called_once_with("What soups are there?")
+                ask.assert_called_once()
+                self.assertEqual(ask.call_args.args, ("What soups are there?",))
+                self.assertTrue(callable(ask.call_args.kwargs["progress"]))
                 pipe.send_text("/quit\r")
                 await asyncio.wait_for(task, 2)
             finally:

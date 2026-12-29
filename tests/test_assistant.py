@@ -4,6 +4,7 @@ import json
 import os
 import tempfile
 import unittest
+import urllib.error
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
@@ -70,6 +71,30 @@ class AssistantTests(unittest.TestCase):
         self.assertEqual(sent[3]["messages"][1]["content"], "What is in my carrot soup?")
         self.assertFalse(sent[0]["store"])
         self.assertEqual(api.writes, [])
+
+    def test_mealie_timeout_stops_the_turn_without_another_model_call(self):
+        api = Mealie()
+        progress = []
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "dummy"}), \
+                patch.object(api, "items", side_effect=RuntimeError("GET /api/recipes: timed out after 10 seconds")), \
+                patch.object(assistant.client, "request", return_value=tool_reply("search_recipes", {"query": "soup"})) as model:
+            session = assistant.Session(api)
+            with self.assertRaisesRegex(RuntimeError, r"Could not read the Mealie library.*timed out after 10 seconds"):
+                session.ask("Which soups do I have?", progress=progress.append)
+        model.assert_called_once()
+        self.assertEqual(model.call_args.kwargs["timeout"], assistant.CHAT_TIMEOUT)
+        self.assertEqual(progress, ["Waiting for OpenAI…", "Reading your Mealie library…"])
+        self.assertEqual(session.history, [])
+
+    def test_mealie_get_reports_bounded_connection_and_read_timeouts(self):
+        with patch.dict(os.environ, {"MEALIE_URL": "https://mealie.example", "MEALIE_TOKEN": "dummy"}):
+            api = assistant.client.Mealie()
+        for error in (urllib.error.URLError(TimeoutError()), TimeoutError()):
+            with self.subTest(error=type(error).__name__), \
+                    patch.object(assistant.client.urllib.request, "urlopen", side_effect=error) as open_url:
+                with self.assertRaisesRegex(RuntimeError, r"GET /api/recipes: timed out after 10 seconds"):
+                    list(api.items("recipes"))
+                self.assertEqual(open_url.call_args.kwargs["timeout"], assistant.client.MEALIE_READ_TIMEOUT)
 
     def test_chat_and_one_shot_entry_points(self):
         options = {"OPENAI_API_KEY": "dummy"}
