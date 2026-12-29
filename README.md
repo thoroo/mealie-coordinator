@@ -43,7 +43,7 @@ Start the CLI with `mealie-coordinator` inside the activated virtual environment
 
 ## Ask about your recipes
 
-Run the CLI without a subcommand to open the full-screen chat, or use `ask` for one question. Use `chat --plain` for a line-by-line prompt. The CLI also uses the plain prompt when piped or when the terminal dependency is unavailable.
+Run the CLI without a subcommand to open the full-screen chat, or use `ask` for one question. Use `chat --plain` for a line-by-line prompt. The CLI also uses the plain prompt when piped or when the terminal dependency is unavailable. On Linux, launch with `.venv/bin/python -m mealie_coordinator` to use the project's installed dependencies without activating the virtual environment.
 
 ```bash
 python3 -m mealie_coordinator

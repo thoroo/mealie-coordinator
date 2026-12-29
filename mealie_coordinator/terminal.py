@@ -102,5 +102,10 @@ def interactive(session, *, plain=False):
     except ModuleNotFoundError as exc:
         if exc.name != "prompt_toolkit":
             raise
+        print(
+            "Full-screen mode needs prompt-toolkit. Activate the project's virtual environment "
+            "or install the project with this Python interpreter. Starting plain chat.",
+            file=sys.stderr,
+        )
         return plain_chat(session)
     return run_screen(session)

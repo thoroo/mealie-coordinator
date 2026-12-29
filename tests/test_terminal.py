@@ -4,6 +4,7 @@ import io
 import json
 import tempfile
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
 from unittest.mock import patch
 
@@ -12,6 +13,27 @@ from tests.test_coordinator import Mealie
 
 
 class TerminalTests(unittest.TestCase):
+    def test_missing_screen_dependency_explains_plain_fallback(self):
+        session = assistant.Session(Mealie())
+        with patch.object(terminal.sys.stdin, "isatty", return_value=True), \
+                patch.object(terminal.sys.stdout, "isatty", return_value=True), \
+                patch.dict(terminal.os.environ, {"TERM": "xterm"}), \
+                patch.dict(terminal.sys.modules, {"mealie_coordinator.screen": None}), \
+                patch.object(terminal, "plain_chat") as plain, redirect_stderr(io.StringIO()) as error:
+            import builtins
+
+            import_module = builtins.__import__
+
+            def without_prompt_toolkit(name, *args, **kwargs):
+                if name == "screen":
+                    raise ModuleNotFoundError(name="prompt_toolkit")
+                return import_module(name, *args, **kwargs)
+
+            with patch.object(builtins, "__import__", side_effect=without_prompt_toolkit):
+                terminal.interactive(session)
+        plain.assert_called_once_with(session)
+        self.assertIn("Activate the project's virtual environment", error.getvalue())
+
     def test_status_shows_library_and_access(self):
         session = assistant.Session(Mealie())
         status = terminal.command(session, "/status").text
