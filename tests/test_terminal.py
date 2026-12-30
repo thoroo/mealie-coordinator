@@ -266,6 +266,78 @@ class TerminalTests(unittest.TestCase):
 
 @unittest.skipUnless(importlib.util.find_spec("prompt_toolkit"), "terminal dependency is unavailable")
 class ScreenTests(unittest.IsolatedAsyncioTestCase):
+    async def test_intro_starts_and_reopens_separate_chats_while_a_reply_is_pending(self):
+        from threading import Event
+
+        from prompt_toolkit.input import create_pipe_input
+        from prompt_toolkit.layout.controls import BufferControl
+        from prompt_toolkit.output import DummyOutput
+
+        from mealie_coordinator.screen import WELCOME, build_screen
+
+        session = assistant.Session(Mealie(), debug=True)
+        first_started = Event()
+        release_first = Event()
+
+        def answer(chat, question, *, progress):
+            if question == "First question":
+                first_started.set()
+                if not release_first.wait(8):
+                    raise RuntimeError("The test did not release the first reply")
+            chat.history.append({"role": "user", "content": question})
+            return f"Reply to {question}"
+
+        def transcript():
+            return next(window.content.buffer.text for window in app.layout.find_all_windows()
+                        if isinstance(window.content, BufferControl) and window.content.buffer.read_only())
+
+        async def until(predicate):
+            while not predicate():
+                await asyncio.sleep(0.01)
+
+        def chat_row(title):
+            screen = app.renderer.last_rendered_screen
+            if screen:
+                for y, cells in screen.data_buffer.items():
+                    if title in "".join(cells[x].char for x in sorted(cells)):
+                        return y + 1
+            return None
+
+        with patch.object(assistant.Session, "ask", autospec=True, side_effect=answer) as ask, create_pipe_input() as pipe:
+            app = build_screen(session, input=pipe, output=DummyOutput())
+            task = asyncio.create_task(app.run_async())
+            try:
+                self.assertEqual(transcript(), WELCOME)
+                pipe.send_text("First question\r")
+                await asyncio.wait_for(until(first_started.is_set), 2)
+                pipe.send_text("unsent first-chat text\x1b")
+                await asyncio.wait_for(until(lambda: chat_row("1. First question") is not None), 3)
+                pipe.send_text("Second question\r")
+                await asyncio.wait_for(until(lambda: "Reply to Second question" in transcript()), 2)
+                second = ask.call_args.args[0]
+                self.assertIsNot(second, session)
+                self.assertIs(second.api, session.api)
+                self.assertTrue(second.debug)
+                self.assertEqual(second.history, [{"role": "user", "content": "Second question"}])
+
+                release_first.set()
+                await asyncio.wait_for(until(lambda: bool(session.history)), 2)
+                self.assertNotIn("First question", transcript())
+                pipe.send_text("\x1b")
+                await asyncio.wait_for(until(lambda: chat_row("1. First question") is not None), 3)
+                x, y = app.output.get_size().columns - 2, chat_row("1. First question")
+                pipe.send_text(f"\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m")
+                await asyncio.wait_for(until(lambda: "Reply to First question" in transcript()), 2)
+                self.assertNotIn("Second question", transcript())
+                self.assertEqual(app.current_buffer.text, "unsent first-chat text")
+                pipe.send_text("\x03/quit\r")
+                await asyncio.wait_for(task, 2)
+            finally:
+                release_first.set()
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+
     async def test_full_screen_keeps_a_bracketed_paste_together_until_review(self):
         from prompt_toolkit.input import create_pipe_input
         from prompt_toolkit.layout.controls import BufferControl

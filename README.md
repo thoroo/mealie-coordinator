@@ -52,6 +52,8 @@ python3 -m mealie_coordinator ask "What soups are in my collection?"
 
 Ask follow-ups in the same session, such as “Which of those use lentils?” Press Enter to send, Alt+Enter to add a line, and Tab to complete slash commands. Use Page Up and Page Down to scroll the transcript.
 
+The intro screen starts a new conversation when you submit a message or command. Press Esc to return to the intro and start another chat, or select an earlier chat by clicking it or pressing Tab and Enter. Each chat keeps its own transcript, recipe draft, and unsent message while the app stays open. Use `/quit` or Ctrl+D to exit.
+
 Use `/search soup` to find recipes with just your Mealie credentials. Search checks names, slugs, descriptions, tags, and categories and displays up to 15 matches. Click a title in full-screen chat or use the hyperlink in terminals that support them. Type `/open 3` to open the third recipe from the latest search in your browser.
 
 | Command | Action |

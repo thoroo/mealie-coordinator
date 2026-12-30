@@ -1,5 +1,6 @@
 """Full-screen terminal interface for the recipe library."""
 import asyncio
+from dataclasses import dataclass
 from threading import Thread
 
 from prompt_toolkit.application import Application, get_app
@@ -11,7 +12,7 @@ from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.key_binding.bindings.scroll import scroll_page_down, scroll_page_up
 from prompt_toolkit.keys import Keys
 from prompt_toolkit.layout import (
-    Dimension, Float, FloatContainer, HSplit, Layout, Window,
+    ConditionalContainer, Dimension, DynamicContainer, Float, FloatContainer, HSplit, Layout, ScrollablePane, Window,
 )
 from prompt_toolkit.layout.controls import FormattedTextControl
 from prompt_toolkit.layout.menus import CompletionsMenu
@@ -20,7 +21,7 @@ from prompt_toolkit.mouse_events import MouseButton, MouseEventType
 from prompt_toolkit.styles import Style
 from prompt_toolkit.widgets import TextArea
 
-from .assistant import printable
+from .assistant import Session, printable
 from .pasted_recipe import QUOTE_ENDINGS
 from .terminal import CHAT_COLORS, CHAT_ERRORS, COMMANDS, command, library_host, line_style, open_recipe_link
 
@@ -37,6 +38,27 @@ WELCOME = """Ask about recipes in your Mealie library.
 
 def bar(text, style):
     return Window(FormattedTextControl(text), height=1, style=f"class:{style}")
+
+
+def chat_row(title, activate):
+    keys = KeyBindings()
+
+    @keys.add("enter")
+    @keys.add(" ")
+    def open_from_keyboard(event):
+        activate()
+
+    control = FormattedTextControl(f"  {title}", focusable=True, key_bindings=keys, show_cursor=False)
+
+    def click(event):
+        if event.event_type == MouseEventType.MOUSE_UP and event.button in (MouseButton.LEFT, MouseButton.NONE):
+            activate()
+            return None
+        return NotImplemented
+
+    control.mouse_handler = click
+    return Window(control, height=1, wrap_lines=False,
+                  style=lambda: "class:chat-row.focused" if get_app().layout.has_focus(control) else "class:chat-row")
 
 
 class TranscriptLexer(Lexer):
@@ -56,11 +78,19 @@ class TranscriptLexer(Lexer):
         return line_tokens
 
 
-def build_screen(session, *, input=None, output=None):
-    """Build the application without taking over the terminal yet."""
+@dataclass
+class ChatView:
+    container: FloatContainer
+    composer: TextArea
+    saving: Condition
+    title: str = ""
+
+
+def build_chat(session, *, start_chat, quit_app, chat_list):
     transcript_links = {}
     transcript_styles = {}
-    transcript = TextArea(text=WELCOME, read_only=True, scrollbar=True, focus_on_click=True,
+    is_intro = Condition(lambda: not view.title)
+    transcript = TextArea(text=WELCOME, read_only=True, scrollbar=True, focus_on_click=True, focusable=~is_intro,
                           lexer=TranscriptLexer(transcript_links, transcript_styles))
     default_mouse_handler = transcript.control.mouse_handler
     composer = TextArea(
@@ -105,7 +135,9 @@ def build_screen(session, *, input=None, output=None):
             collected = f"{count} {'line' if count == 1 else 'lines'} collected" if count else "Enter collect"
             review = "Close quote or /done" if session.paste.closing_quotes else "/done review"
             return f"  {collected}  ·  {review}  ·  /cancel discard"
-        shortcuts = "  PgUp/PgDn scroll  ·  Ctrl+D exit"
+        if is_intro():
+            return "  Enter start chat  ·  Click a chat or use Tab"
+        shortcuts = "  PgUp/PgDn scroll  ·  Esc chats"
         if get_app().output.get_size().columns >= 90:
             shortcuts = "  Enter send  ·  Alt+Enter newline  ·  Tab commands  ·" + shortcuts
         return shortcuts
@@ -152,10 +184,13 @@ def build_screen(session, *, input=None, output=None):
         question = line.strip()
         capturing = session.paste.capture
         if not capturing and question in {"/quit", "/exit"}:
-            event.app.exit()
+            quit_app()
             return
         if activity or (not question and not capturing):
             return
+        if is_intro():
+            transcript.buffer.set_document(Document(""), bypass_readonly=True)
+            start_chat(view, question)
         parsing_recipe = session.paste.starts_parse(line)
         composer.buffer.reset(append_to_history=not capturing and not parsing_recipe)
         if parsing_recipe:
@@ -177,7 +212,7 @@ def build_screen(session, *, input=None, output=None):
         if question.startswith("/"):
             result = command(session, question)
             if result.exit:
-                event.app.exit()
+                quit_app()
             elif result.clear:
                 transcript_links.clear()
                 transcript_styles.clear()
@@ -228,6 +263,9 @@ def build_screen(session, *, input=None, output=None):
 
     @keys.add("tab")
     def complete_command(event):
+        if is_intro() and (not event.app.layout.has_focus(composer) or not composer.text):
+            event.app.layout.focus_next()
+            return
         if not event.app.layout.has_focus(composer):
             return
         buffer = composer.buffer
@@ -242,18 +280,22 @@ def build_screen(session, *, input=None, output=None):
         elif matches:
             buffer.start_completion(select_first=False)
 
+    @keys.add("s-tab", filter=is_intro)
+    def previous_chat(event):
+        event.app.layout.focus_previous()
+
     @keys.add("escape", "enter")
     def newline(event):
         event.app.layout.focus(composer)
         composer.buffer.insert_text("\n")
 
-    @keys.add("pageup")
+    @keys.add("pageup", filter=~is_intro)
     def previous_page(event):
         event.app.layout.focus(transcript)
         scroll_page_up(event)
         event.app.layout.focus(composer)
 
-    @keys.add("pagedown")
+    @keys.add("pagedown", filter=~is_intro)
     def next_page(event):
         event.app.layout.focus(transcript)
         scroll_page_down(event)
@@ -264,26 +306,75 @@ def build_screen(session, *, input=None, output=None):
         composer.buffer.reset()
         event.app.layout.focus(composer)
 
+    body = HSplit([
+        transcript,
+        ConditionalContainer(DynamicContainer(chat_list), filter=is_intro),
+        bar(lambda: "  Paste recipe text" if session.paste.capture else "  New chat" if is_intro()
+            else "  Your message", "input-label"),
+        composer,
+        bar(footer, "footer"),
+    ], key_bindings=keys)
+    root = FloatContainer(content=body, floats=[Float(xcursor=True, ycursor=True, content=CompletionsMenu())])
+    view = ChatView(root, composer, Condition(lambda: activity == saving))
+    return view
+
+
+def build_screen(session, *, input=None, output=None):
+    """Build the application without taking over the terminal yet."""
+    keys = KeyBindings()
+    conversations = []
+    selected = None
+    history_buttons = HSplit([])
+    history = ConditionalContainer(HSplit([
+        bar("  Chats", "header"),
+        ScrollablePane(history_buttons, height=lambda: Dimension(min=1, preferred=min(5, len(conversations)), max=5),
+                       show_scrollbar=False),
+    ]), filter=Condition(lambda: bool(conversations)))
+
+    def select(view):
+        nonlocal selected
+        selected = view
+        get_app().layout.focus((selected or intro).composer)
+
+    def start_chat(view, question):
+        nonlocal intro
+        title = " ".join(printable(question).split())
+        if question.split(maxsplit=1)[0] == "/add":
+            title = "Recipe import"
+        view.title = title if len(title) <= 34 else title[:33] + "…"
+        conversations.append(view)
+        history_buttons.children.append(chat_row(f"{len(conversations)}. {view.title}", lambda: select(view)))
+        intro = make_intro(Session(session.api, debug=session.debug))
+        select(view)
+
+    def quit_app():
+        if not any(chat.saving() for chat in conversations):
+            get_app().exit()
+
+    def make_intro(chat_session):
+        return build_chat(chat_session, start_chat=start_chat, quit_app=quit_app, chat_list=lambda: history)
+
+    intro = make_intro(session)
+
+    @keys.add("escape", filter=Condition(lambda: selected is not None))
+    def show_intro(event):
+        select(None)
+
     @keys.add("c-d")
-    def leave(event):
-        if activity != saving:
-            event.app.exit()
+    def quit_key(event):
+        quit_app()
 
     header = [
         ("class:title", "  Mealie Coordinator  "),
         ("class:header", f"  {printable(library_host(session))}"),
     ]
-    body = HSplit([
+    root = HSplit([
         bar(header, "header"),
         Window(height=1),
-        transcript,
-        bar(lambda: "  Paste recipe text" if session.paste.capture else "  Your message", "input-label"),
-        composer,
-        bar(footer, "footer"),
+        DynamicContainer(lambda: (selected or intro).container),
     ])
-    root = FloatContainer(content=body, floats=[Float(xcursor=True, ycursor=True, content=CompletionsMenu())])
     return Application(
-        layout=Layout(root, focused_element=composer),
+        layout=Layout(root, focused_element=intro.composer),
         key_bindings=keys,
         style=Style.from_dict({
             **CHAT_COLORS,
@@ -293,6 +384,8 @@ def build_screen(session, *, input=None, output=None):
             "input-label": "bg:#243b60 #c1dcff bold",
             "composer": "bg:#17263d #e3efff",
             "footer": "#ddc896",
+            "chat-row": "bg:#192b39 #a7ceff",
+            "chat-row.focused": "bg:#243b60 #c1dcff bold",
         }),
         full_screen=True,
         mouse_support=True,
