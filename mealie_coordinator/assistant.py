@@ -160,8 +160,9 @@ class Library:
 
 
 class Session:
-    def __init__(self, api):
+    def __init__(self, api, *, debug=False):
         self.api = api
+        self.debug = debug
         self.history = []
         self.search_results = []
         self.paste = PasteRecipe()

@@ -41,6 +41,8 @@ class Mealie:
         other = {**copy.deepcopy(RECIPE), "id": "second", "slug": "lentil-soup", "name": "Lentil soup"}
         self.recipes = {"carrot-soup": copy.deepcopy(RECIPE), "lentil-soup": other}
         self.writes = []
+        self.parser_requests = []
+        self.parsed_ingredients = []
         self.fail_write = False
 
     def items(self, kind):
@@ -57,6 +59,9 @@ class Mealie:
     def call(self, method, path, body=None):
         if method == "GET" and path == "/api/users/self":
             return {"groupSlug": "home"}
+        if method == "POST" and path == "/api/parser/ingredients":
+            self.parser_requests.append(copy.deepcopy(body))
+            return copy.deepcopy(self.parsed_ingredients)
         self.writes.append((method, path, copy.deepcopy(body)))
         if self.fail_write:
             raise RuntimeError("Connection lost")

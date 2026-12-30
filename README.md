@@ -99,7 +99,7 @@ In chat, enter `/add` to keep the recipe in its original language, or enter a ta
 
 Review the draft and its notes about unclear amounts or missing steps. Use `/source` to see the original text again. Correct a title, description, or yield with `/edit title TEXT`, `/edit description TEXT`, or `/edit servings TEXT`. To replace a list, enter `/edit ingredients` or `/edit steps`, paste one item per line, then enter `/done` on its own. Use `/draft` to show the current version.
 
-Enter `/save` to confirm and import the draft into Mealie. The recipe needs a title, at least one ingredient, and at least one step.
+Enter `/save` to confirm and import the draft into Mealie. The recipe needs a title, at least one ingredient, and at least one step. The app uses Mealie's ingredient parser to fill in quantities and link matching foods and units from your group. Unmatched lines stay as text. [Mealie ingredient parser guide](https://mealie.io/contributors/guides/ingredient-parser/)
 
 Use `/cancel` to discard the current paste or draft.
 

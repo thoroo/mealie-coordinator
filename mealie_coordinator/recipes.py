@@ -262,6 +262,63 @@ def verify_update(before, body, observed):
         raise RuntimeError(f"Verification failed for {before['slug']}: {', '.join(changed)}")
 
 
+def ingredient_fields(row):
+    return (row.get("referenceId"), row.get("quantity"), (row.get("unit") or {}).get("id"),
+            (row.get("food") or {}).get("id"), row.get("note") or "", row.get("originalText"))
+
+
+def interpret_pasted_ingredients(api, recipe, job):
+    rows = recipe["recipeIngredient"]
+    inputs = []
+    for index, row in enumerate(rows):
+        if not isinstance(row, dict) or row.get("food") or row.get("unit") or row.get("referencedRecipe"):
+            continue
+        text = row.get("originalText") or row.get("note")
+        if isinstance(text, str) and text.strip():
+            inputs.append((index, text))
+    stats = job["ingredientParsing"] = {"structured": 0, "total": len(inputs)}
+    if not inputs:
+        return recipe
+    try:
+        parsed = api.call("POST", "/api/parser/ingredients", {
+            "parser": "brute", "ingredients": [text for _, text in inputs],
+        })
+    except (OSError, RuntimeError):
+        stats["warning"] = "Mealie’s ingredient parser was unavailable."
+        return recipe
+    if not isinstance(parsed, list) or len(parsed) != len(inputs):
+        stats["warning"] = "Mealie returned an unexpected ingredient parser response."
+        return recipe
+
+    updated = copy.deepcopy(rows)
+    for (index, text), item in zip(inputs, parsed):
+        if not isinstance(item, dict) or item.get("input") != text:
+            continue
+        parsed_row = item.get("ingredient")
+        if not isinstance(parsed_row, dict) or (parsed_row.get("referencedRecipe") or parsed_row.get("substitutions")):
+            continue
+        food, unit = parsed_row.get("food"), parsed_row.get("unit")
+        quantity, note = parsed_row.get("quantity"), parsed_row.get("note")
+        if (not isinstance(food, dict) or not food.get("id")
+                or (unit is not None and (not isinstance(unit, dict) or not unit.get("id")))
+                or type(quantity) not in (int, float) or not math.isfinite(quantity) or quantity <= 0
+                or (note is not None and not isinstance(note, str))):
+            continue
+        updated[index].update(food=food, unit=unit, quantity=quantity, note=note or "", originalText=text)
+        stats["structured"] += 1
+    if not stats["structured"]:
+        return recipe
+
+    slug = recipe["slug"]
+    api.call("PATCH", api.path("recipes", slug), patch_body({"recipeIngredient": updated}))
+    observed = api.get("recipes", slug)
+    if (observed.get("id") != recipe["id"] or observed.get("slug") != slug
+            or list(map(ingredient_fields, observed.get("recipeIngredient") or []))
+            != list(map(ingredient_fields, updated))):
+        raise RuntimeError(f"Could not verify the interpreted ingredients on the created recipe {slug}")
+    return observed
+
+
 def apply(api, path, plan, execute, *, stream=None):
     if plan.get("version") != 1 or plan.get("server") != api.base:
         raise ValueError("Plan version or Mealie server does not match")
@@ -310,6 +367,9 @@ def apply(api, path, plan, execute, *, stream=None):
                 if (observed.get("slug") != slug or not observed.get("id") or not observed.get("name")
                         or not observed.get("recipeIngredient") or not observed.get("recipeInstructions")):
                     raise RuntimeError(f"Imported recipe is incomplete: {slug}")
+                if source == "paste":
+                    observed = interpret_pasted_ingredients(api, observed, job)
+                    job["after"] = observed
             else:
                 body = patch_body(changes)
                 result = api.call("PATCH", api.path("recipes", before["slug"]), body)

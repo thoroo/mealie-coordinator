@@ -143,7 +143,7 @@ def command(session, line):
         name, *args = line.split(maxsplit=1)
         argument = args[0].rstrip() if args else ""
         if name in pasted_recipe.COMMANDS:
-            result = session.paste.command(session.api, name, line if name == "/add" else argument)
+            result = session.paste.command(session.api, name, line if name == "/add" else argument, debug=session.debug)
             if isinstance(result, pasted_recipe.SavedRecipe):
                 links = (RecipeLink(0, 0, result.url),) if result.url else ()
                 return CommandResult(result.text, links=links)

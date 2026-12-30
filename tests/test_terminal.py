@@ -170,6 +170,43 @@ class TerminalTests(unittest.TestCase):
                          ["Smält chokladen.", "Rör ner citronskal."])
         self.assertNotIn("description", schema)
 
+    def test_paste_saves_matched_ingredients_and_preserves_unmatched_text(self):
+        with patch.object(cli, "Mealie", return_value=Mealie()), patch.object(terminal, "interactive") as run:
+            self.assertEqual(cli.main(["--debug"]), 0)
+        session = run.call_args.args[0]
+        lines = ["2,4 liter vispgrädde", "¾ dl strösocker", "12 gelatinblad", "½–1 citron"]
+        session.api.parsed_ingredients = [
+            {"input": lines[0], "ingredient": {"quantity": 2.4, "food": {"id": "cream"}, "unit": {"id": "liter"}}},
+            {"input": lines[1], "ingredient": {"quantity": 0.75, "food": {"id": "sugar"}, "unit": {"id": "dl"}}},
+            {"input": lines[2], "ingredient": {"quantity": 12, "food": {"id": "gelatin"}, "unit": None}},
+            {"input": lines[3], "ingredient": {"quantity": 0.5, "food": {"name": "citron"}, "unit": None}},
+        ]
+        draft = {**BRIEF_DRAFT, "recipeIngredient": lines, "warnings": []}
+        with tempfile.TemporaryDirectory() as workdir, \
+                patch.object(recipes, "PLAN_DIR", Path(workdir)), \
+                patch.object(recipe_ai, "generate_json", return_value=(draft, {})):
+            for command in ('/add "Saffranspannacotta"', "/draft"):
+                terminal.command(session, command)
+            self.assertEqual(session.api.parser_requests, [])
+            result = terminal.command(session, "/save")
+            journal, = Path(workdir).glob("add-*.json")
+            saved_job = json.loads(journal.read_text())["jobs"][0]
+
+        url = "https://mealie.example/g/home/r/lemon-soup"
+        self.assertEqual(result.text.splitlines()[0], url)
+        self.assertEqual(result.links, (terminal.RecipeLink(0, 0, url),))
+        self.assertIn(f"Plan journal: {journal}", result.text)
+        self.assertIn("Ingredients interpreted: 3 of 4", result.text)
+        self.assertEqual(session.api.parser_requests, [{"parser": "brute", "ingredients": lines}])
+        self.assertEqual([write[0] for write in session.api.writes], ["POST", "PATCH"])
+        rows = session.api.recipes["lemon-soup"]["recipeIngredient"]
+        self.assertEqual([row["quantity"] for row in rows], [2.4, 0.75, 12, 0])
+        self.assertEqual([row["originalText"] for row in rows], lines)
+        self.assertEqual([row["referenceId"] for row in rows], [f"imported-{index}" for index in range(4)])
+        self.assertEqual(rows[-1]["note"], lines[-1])
+        self.assertEqual(saved_job["status"], "applied")
+        self.assertEqual(saved_job["after"]["recipeIngredient"], rows)
+
     def test_failed_import_requires_checking_the_journal_before_retry(self):
         session = assistant.Session(Mealie())
         session.api.fail_write = True
@@ -180,6 +217,32 @@ class TerminalTests(unittest.TestCase):
                 terminal.command(session, line)
             self.assertIn("Check Mealie and the journal", terminal.command(session, "/save").text)
             self.assertIn("prior write needs reconciliation", terminal.command(session, "/save").text)
+            self.assertEqual(len(session.api.writes), 1)
+
+    def test_interpretation_write_failure_does_not_create_the_recipe_again(self):
+        session = assistant.Session(Mealie())
+        session.api.parsed_ingredients = [
+            {"input": "1 cup lentils", "ingredient": {"quantity": 1, "food": {"id": "lentils"}, "unit": {"id": "cup"}}},
+            {"input": "1 lemon", "ingredient": {"quantity": 1, "food": {"id": "lemon"}, "unit": None}},
+        ]
+        call_api = session.api.call
+
+        def disconnected_on_patch(method, path, body=None):
+            if method == "PATCH":
+                raise RuntimeError("Connection lost")
+            return call_api(method, path, body)
+
+        with tempfile.TemporaryDirectory() as workdir, \
+                patch.object(recipes, "PLAN_DIR", Path(workdir)), \
+                patch.object(session.api, "call", side_effect=disconnected_on_patch), \
+                patch.object(recipe_ai, "generate_json", return_value=({**BRIEF_DRAFT, "warnings": []}, {})):
+            terminal.command(session, '/add "Lemon soup"')
+            self.assertIn("Check Mealie and the journal", terminal.command(session, "/save").text)
+            self.assertIn("prior write needs reconciliation", terminal.command(session, "/save").text)
+            journal, = Path(workdir).glob("add-*.json")
+            job = json.loads(journal.read_text())["jobs"][0]
+            self.assertEqual(job["createdSlug"], "lemon-soup")
+            self.assertEqual(job["status"], "needs-review")
             self.assertEqual(len(session.api.writes), 1)
 
     def test_plain_chat_parses_quoted_add_across_input_lines(self):

@@ -157,7 +157,7 @@ class PasteRecipe:
             return self.preview()
         return "Use /edit title TEXT, /edit description TEXT, /edit servings TEXT, /edit ingredients, or /edit steps."
 
-    def confirm(self, api):
+    def confirm(self, api, *, debug=False):
         for label in ("title", "ingredients", "steps"):
             if not self.draft[FIELDS[label]]:
                 return f"Add the missing {label} with /edit before saving."
@@ -181,9 +181,15 @@ class PasteRecipe:
             except (OSError, RuntimeError):
                 pass
         lines = [url or f"Saved in Mealie as {slug}. The recipe URL is unavailable."]
+        if debug:
+            lines.extend(["", f"Plan journal: {path}", output.getvalue().strip()])
+            if stats := job.get("ingredientParsing"):
+                lines.append(f"Ingredients interpreted: {stats['structured']} of {stats['total']}")
+                if warning := stats.get("warning"):
+                    lines.append(warning)
         return SavedRecipe("\n".join(lines), url)
 
-    def command(self, api, name, argument):
+    def command(self, api, name, argument, *, debug=False):
         if name == "/add":
             if self.draft is not None:
                 return "A draft is open. Use /draft to review it or /cancel to discard it."
@@ -219,4 +225,4 @@ class PasteRecipe:
             if self.path:
                 return f"A save was started. Check the plan journal: {self.path}"
             return self.edit(argument)
-        return self.confirm(api)
+        return self.confirm(api, debug=debug)
