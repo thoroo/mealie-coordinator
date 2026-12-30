@@ -61,8 +61,13 @@ class Mealie:
         if self.fail_write:
             raise RuntimeError("Connection lost")
         if method == "POST":
+            imported = json.loads(body["data"]) if "data" in body else BRIEF_DRAFT
             self.recipes["lemon-soup"] = {
-                **copy.deepcopy(BRIEF_DRAFT), "slug": "lemon-soup", "id": "new-recipe",
+                **copy.deepcopy(imported), "slug": "lemon-soup", "id": "new-recipe",
+                "recipeIngredient": [
+                    {"originalText": text, "note": text, "referenceId": f"imported-{index}", "quantity": 0}
+                    for index, text in enumerate(imported["recipeIngredient"])
+                ],
             }
             return "lemon-soup"
         slug = path.rsplit("/", 1)[-1]

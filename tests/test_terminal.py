@@ -8,8 +8,8 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import call, patch
 
-from mealie_coordinator import assistant, cli, terminal
-from tests.test_coordinator import Mealie
+from mealie_coordinator import assistant, cli, recipe_ai, recipes, terminal
+from tests.test_coordinator import BRIEF_DRAFT, Mealie
 
 
 class TerminalTests(unittest.TestCase):
@@ -99,7 +99,7 @@ class TerminalTests(unittest.TestCase):
         session = assistant.Session(Mealie())
         status = terminal.command(session, "/status").text
         self.assertIn("mealie.example", status)
-        self.assertIn("Read-only chat", status)
+        self.assertIn("Recipe imports require /save", status)
         self.assertNotIn(session.model, status)
         self.assertNotIn("/model", terminal.command(session, "/help").text)
 
@@ -126,9 +126,128 @@ class TerminalTests(unittest.TestCase):
         self.assertTrue(terminal.command(session, "/clear").clear)
         self.assertEqual(session.history, [])
 
+    def test_plain_chat_paste_flags_gaps_and_applies_only_after_edits_and_save(self):
+        session = assistant.Session(Mealie())
+        draft = {
+            "name": "Citrontryfflar", "description": "", "recipeYield": "",
+            "recipeIngredient": ["? g choklad", "½ citron"], "recipeInstructions": [],
+            "warnings": ["Otydlig mängd choklad.", "Tillagningssteg saknas."],
+        }
+        source = "Citrontryfflar\n\nIngredienser\n? g choklad\n½ citron"
+
+        def prompts():
+            yield from ["/add", *source.split("\n"), "/done", "/source", "/save"]
+            self.assertEqual(session.api.writes, [])
+            yield from ["/edit ingredients", "200 g choklad", "½ citron", "/done",
+                        "/edit servings 8 tryfflar", "/edit steps", "Smält chokladen.",
+                        "Rör ner citronskal.", "/done", "/draft"]
+            self.assertEqual(session.api.writes, [])
+            yield from ["/save", "/save", "/quit"]
+
+        with tempfile.TemporaryDirectory() as workdir, \
+                patch.object(recipes, "PLAN_DIR", Path(workdir)), \
+                patch.object(recipe_ai, "generate_json", return_value=(draft, {})) as ai, \
+                patch.object(session, "ask") as ask, \
+                patch("builtins.input", side_effect=prompts()), redirect_stdout(io.StringIO()) as output:
+            terminal.plain_chat(session)
+            journal, = Path(workdir).glob("add-*.json")
+            self.assertEqual(json.loads(journal.read_text())["jobs"][0]["status"], "applied")
+
+        ask.assert_not_called()
+        ai.assert_called_once()
+        self.assertEqual(ai.call_args.args[1], {"recipeText": source, "targetLanguage": None})
+        self.assertIn(source, output.getvalue())
+        self.assertIn("Otydlig mängd choklad.", output.getvalue())
+        self.assertIn("Add the missing steps", output.getvalue())
+        self.assertIn("\nhttps://mealie.example/g/home/r/lemon-soup\n", output.getvalue())
+        self.assertNotIn("Plan journal", output.getvalue())
+        (method, endpoint, body), = session.api.writes
+        self.assertEqual((method, endpoint), ("POST", "/api/recipes/create/html-or-json"))
+        schema = json.loads(body["data"])
+        self.assertEqual(schema["recipeYield"], "8 tryfflar")
+        self.assertEqual(schema["recipeIngredient"], ["200 g choklad", "½ citron"])
+        self.assertEqual([step["text"] for step in schema["recipeInstructions"]],
+                         ["Smält chokladen.", "Rör ner citronskal."])
+        self.assertNotIn("description", schema)
+
+    def test_failed_import_requires_checking_the_journal_before_retry(self):
+        session = assistant.Session(Mealie())
+        session.api.fail_write = True
+        with tempfile.TemporaryDirectory() as workdir, \
+                patch.object(recipes, "PLAN_DIR", Path(workdir)), \
+                patch.object(recipe_ai, "generate_json", return_value=({**BRIEF_DRAFT, "warnings": []}, {})):
+            for line in ("/add", "Lemon soup", "/done"):
+                terminal.command(session, line)
+            self.assertIn("Check Mealie and the journal", terminal.command(session, "/save").text)
+            self.assertIn("prior write needs reconciliation", terminal.command(session, "/save").text)
+            self.assertEqual(len(session.api.writes), 1)
+
 
 @unittest.skipUnless(importlib.util.find_spec("prompt_toolkit"), "terminal dependency is unavailable")
 class ScreenTests(unittest.IsolatedAsyncioTestCase):
+    async def test_full_screen_keeps_a_bracketed_paste_together_until_review(self):
+        from prompt_toolkit.input import create_pipe_input
+        from prompt_toolkit.layout.controls import BufferControl
+        from prompt_toolkit.output import DummyOutput
+
+        from mealie_coordinator.screen import build_screen
+
+        session = assistant.Session(Mealie())
+        source = "Soppa\n\n4 portioner\n1 citron\nKoka."
+
+        async def wait_for_text(text, occurrences=1):
+            while transcript.text.count(text) < occurrences:
+                await asyncio.sleep(0.01)
+
+        with patch.object(recipe_ai, "generate_json", return_value=({**BRIEF_DRAFT, "warnings": []}, {})) as ai, \
+                patch.object(session, "ask") as ask, create_pipe_input() as pipe:
+            app = build_screen(session, input=pipe, output=DummyOutput())
+            transcript_window = next(window for window in app.layout.find_all_windows()
+                                     if isinstance(window.content, BufferControl) and window.content.buffer.read_only())
+            transcript = transcript_window.content.buffer
+            task = asyncio.create_task(app.run_async())
+            try:
+                pipe.send_text("/add English\r")
+                await asyncio.wait_for(wait_for_text("Paste the recipe text"), 2)
+                pipe.send_text(f"\x1b[200~{source}\x1b[201~\r")
+                await asyncio.wait_for(wait_for_text(f"Pasted recipe text\n{source}"), 2)
+                ai.assert_not_called()
+                self.assertEqual(session.api.writes, [])
+                pipe.send_text("/done\r")
+                await asyncio.wait_for(wait_for_text("Title: Lemon soup"), 2)
+                ai.assert_called_once()
+                self.assertEqual(ai.call_args.args[1], {"recipeText": source, "targetLanguage": "English"})
+                ask.assert_not_called()
+                self.assertEqual(session.api.writes, [])
+                with tempfile.TemporaryDirectory() as workdir, \
+                        patch.object(recipes, "PLAN_DIR", Path(workdir)), \
+                        patch.object(terminal.webbrowser, "open", return_value=True) as browser:
+                    pipe.send_text("/save\r")
+                    url = "https://mealie.example/g/home/r/lemon-soup"
+                    await asyncio.wait_for(wait_for_text(f"/save\n\n{url}\n"), 2)
+                    row = transcript.document.lines.index(url)
+                    async def wait_for_link():
+                        while (row, 0) not in transcript_window.render_info._rowcol_to_yx:
+                            await asyncio.sleep(0.01)
+
+                    await asyncio.wait_for(wait_for_link(), 2)
+                    y, x = transcript_window.render_info._rowcol_to_yx[row, 0]
+                    before_click = transcript.text
+                    pipe.send_text(f"\x1b[<0;{x + 1};{y + 1}M\x1b[<0;{x + 1};{y + 1}m")
+                    async def wait_for_browser():
+                        while not browser.called:
+                            await asyncio.sleep(0.01)
+
+                    await asyncio.wait_for(wait_for_browser(), 2)
+                    pipe.send_text("/quit\r")
+                    await asyncio.wait_for(task, 2)
+                    browser.assert_called_once_with(url)
+                    self.assertEqual(transcript.text, before_click)
+            finally:
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+
     async def test_full_screen_renders_and_accepts_a_question(self):
         from prompt_toolkit.data_structures import Size
         from prompt_toolkit.input import create_pipe_input

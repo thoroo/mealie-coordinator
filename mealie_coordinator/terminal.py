@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import client, recipes
+from . import client, pasted_recipe, recipes
 from .assistant import Library, printable
 from .config import default_translation_language
 from .storage import read
@@ -17,11 +17,33 @@ COMMANDS = {
     "/status": "Show session settings",
     "/search": "Find recipes with /search QUERY",
     "/open": "Open a search result with /open NUMBER",
+    **pasted_recipe.COMMANDS,
     "/review": "Preview a saved plan with /review PATH",
     "/clear": "Clear the conversation",
     "/quit": "Exit Mealie Coordinator",
 }
 CHAT_ERRORS = (RuntimeError, OSError, ValueError, KeyError, TypeError, IndexError)
+CHAT_COLORS = {
+    "user-input": "#a7ceff",
+    "reply": "#69d8c0 bold",
+    "section": "#79dcc7 bold",
+    "instruction": "#e9c981",
+    "warning": "#ffcf7e bold",
+    "error": "#ff9b9b",
+    "recipe-link": "#55c8b7 underline",
+}
+
+
+def line_style(line):
+    if line in {"Ingredients", "Steps"} or line.startswith(("Title:", "Servings or yield:")):
+        return "class:section"
+    if line.startswith(("Review notes", "  - ")):
+        return "class:warning"
+    if line.startswith(("Use /", "Enter /", "Paste the ", "Continue pasting.", "Reading pasted recipe", "Usage:")):
+        return "class:instruction"
+    if line.startswith("Error:"):
+        return "class:error"
+    return ""
 
 
 @dataclass(frozen=True)
@@ -45,7 +67,7 @@ class CommandResult:
             prefix, title = line[:link.title_start], line[link.title_start:]
             if hyperlinks and link.url.isprintable():
                 lines[link.row] = f"{prefix}\x1b]8;;{link.url}\x1b\\{title}\x1b]8;;\x1b\\"
-            else:
+            elif title != link.url:
                 label = title.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
                 lines[link.row] = f"{prefix}[{label}]({printable(link.url)})"
         return "\n".join(lines)
@@ -116,8 +138,16 @@ def open_recipe_link(url, title=None):
 
 def command(session, line):
     try:
+        if session.paste.capture:
+            return CommandResult(session.paste.collect(line))
         name, *args = line.split(maxsplit=1)
         argument = args[0].rstrip() if args else ""
+        if name in pasted_recipe.COMMANDS:
+            result = session.paste.command(session.api, name, argument)
+            if isinstance(result, pasted_recipe.SavedRecipe):
+                links = (RecipeLink(0, 0, result.url),) if result.url else ()
+                return CommandResult(result.text, links=links)
+            return CommandResult(result)
         if name in ("/quit", "/exit") and not argument:
             return CommandResult(exit=True)
         if name == "/help" and not argument:
@@ -130,7 +160,7 @@ def command(session, line):
         if name == "/status" and not argument:
             return CommandResult(
                 f"Library  {library_host(session)}\n"
-                f"Access   Read-only chat\n"
+                f"Access   Recipe imports require /save\n"
                 f"Default translation  {default_translation_language() or 'Unset'}\n"
                 f"OpenAI key  {'Configured' if os.getenv('OPENAI_API_KEY') else 'Missing'}"
             )
@@ -160,18 +190,22 @@ def plain_chat(session):
     print("Mealie Coordinator · Ask about your recipes. /help for commands.")
     while True:
         try:
-            question = input("Mealie > ").strip()
+            line = input("Paste > " if session.paste.capture else "Mealie > ")
         except (EOFError, KeyboardInterrupt):
             print()
             return
-        if not question:
+        question = line.strip()
+        if not question and not session.paste.capture:
             continue
         try:
-            if question.startswith("/"):
-                result = command(session, question)
+            if session.paste.capture or question.startswith("/"):
+                if session.paste.starts_parse(line):
+                    print("Reading pasted recipe with OpenAI…", flush=True)
+                result = command(session, line if session.paste.capture else question)
                 if result.exit:
                     return
-                print(result.plain_text(hyperlinks=sys.stdout.isatty()))
+                if result.text:
+                    print(result.plain_text(hyperlinks=sys.stdout.isatty()))
             else:
                 print(printable(session.ask(question)))
         except CHAT_ERRORS as exc:

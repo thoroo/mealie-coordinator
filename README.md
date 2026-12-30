@@ -52,12 +52,13 @@ python3 -m mealie_coordinator ask "What soups are in my collection?"
 
 Ask follow-ups in the same session, such as “Which of those use lentils?” Press Enter to send, Alt+Enter to add a line, and Tab to complete slash commands. Use Page Up and Page Down to scroll the transcript.
 
-Use `/search soup` to find recipes with just your Mealie credentials. Search checks names, slugs, descriptions, tags, and categories and displays up to 15 matches. Click a recipe title in full-screen chat to open it. Plain chat shows linked titles on terminals that support hyperlinks. Type `/open 3` to open the third recipe from the latest search in your browser.
+Use `/search soup` to find recipes with just your Mealie credentials. Search checks names, slugs, descriptions, tags, and categories and displays up to 15 matches. Click a title in full-screen chat or use the hyperlink in terminals that support them. Type `/open 3` to open the third recipe from the latest search in your browser.
 
 | Command | Action |
 | --- | --- |
 | `/search QUERY` | Find matching recipes and display linked titles |
 | `/open NUMBER` | Open a result from the latest search in your browser |
+| `/add [LANGUAGE]` | Paste a recipe and open an editable draft |
 | `/status` | Show the Mealie host and translation default |
 | `/review PATH` | Preview a saved plan |
 | `/clear` | Reset the conversation |
@@ -93,6 +94,14 @@ python3 -m mealie_coordinator ingredients carrot-soup --append '1 pinch of black
 ```
 
 ## Add a recipe
+
+In chat, enter `/add` to keep the recipe in its original language, or enter a target language such as `/add Swedish`. Paste the multiline recipe text, including text copied from an image, and press Enter to collect it. Full-screen chat shows the collected text in the transcript. Enter `/done` on its own to send it to OpenAI and generate the draft.
+
+Review the draft and its notes about unclear amounts or missing steps. Use `/source` to see the original text again. Correct a title, description, or yield with `/edit title TEXT`, `/edit description TEXT`, or `/edit servings TEXT`. To replace a list, enter `/edit ingredients` or `/edit steps`, paste one item per line, then enter `/done` on its own. Use `/draft` to show the current version.
+
+Enter `/save` to confirm and import the draft into Mealie. The recipe needs a title, at least one ingredient, and at least one step.
+
+Use `/cancel` to discard the current paste or draft.
 
 URL imports use Mealie's native recipe scraper. The URL plan shows the source, and Mealie fetches and parses it during apply. A text brief generates a recipe draft for review before import. Review the quantities and cooking steps before applying a draft. [Mealie API reference](https://demo.mealie.io/docs)
 

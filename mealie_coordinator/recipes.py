@@ -26,6 +26,7 @@ DRAFT_LISTS = ("recipeIngredient", "recipeInstructions")
 CREATE_ENDPOINTS = {
     "url": "/api/recipes/create/url",
     "prompt": "/api/recipes/create/html-or-json",
+    "paste": "/api/recipes/create/html-or-json",
 }
 UPDATE_FIELDS = {
     "translate": set(recipe_ai.RECIPE_FIELDS) | {"slug"},
@@ -52,10 +53,14 @@ def recipe_url(value):
     return value
 
 
-def validate_draft(value):
+def validate_draft(value, *, pasted=False):
     if not isinstance(value, dict) or set(value) != set(DRAFT_TEXT + DRAFT_LISTS):
         raise ValueError("Draft must contain name, description, yield, ingredients, and instructions")
-    result = {key: nonblank(value[key]) for key in DRAFT_TEXT}
+    result = {"name": nonblank(value["name"])}
+    for key in DRAFT_TEXT[1:]:
+        if pasted and isinstance(value[key], str) and not value[key].strip():
+            continue
+        result[key] = nonblank(value[key])
     for key in DRAFT_LISTS:
         if not isinstance(value[key], list) or not value[key]:
             raise ValueError(f"{key} must be a non-empty list")
@@ -65,9 +70,12 @@ def validate_draft(value):
 
 def import_body(source, proposal):
     options = {"includeTags": False, "includeCategories": False}
+    if source not in CREATE_ENDPOINTS:
+        raise ValueError(f"Unknown recipe source: {source}")
     if source == "url":
         return {**options, "url": recipe_url(proposal)}
-    schema = {"@context": "https://schema.org", "@type": "Recipe", **validate_draft(proposal)}
+    schema = {"@context": "https://schema.org", "@type": "Recipe",
+              **validate_draft(proposal, pasted=source == "paste")}
     schema["recipeInstructions"] = [
         {"@type": "HowToStep", "text": line} for line in schema["recipeInstructions"]
     ]
@@ -152,29 +160,35 @@ def propose(recipe, args, languages=None):
 
 
 def make_plan(api, args, languages=None):
-    plan = {"version": 1, "server": api.base, "operation": args.command, "jobs": []}
     if args.command == "add":
         if args.url is not None:
-            job = {"source": "url", "proposal": recipe_url(args.url)}
-        else:
-            proposal, usage = recipe_ai.generate_json(DRAFT_PROMPT, {
-                "brief": nonblank(args.prompt), "language": args.language,
-            })
-            job = {"source": "prompt", "proposal": validate_draft(proposal), "usage": usage}
-        plan["jobs"].append({**job, "status": "planned"})
-    else:
-        if languages is not None:
-            plan["translation"] = languages
-        for item in select_recipes(api, args.recipes, getattr(args, "all", False)):
-            recipe = get_recipe(api, item)
-            print(f"Planning {recipe['name']} ({recipe['slug']})", flush=True, file=sys.stderr)
-            changes, usage = propose(recipe, args, languages)
-            plan["jobs"].append({
-                "before": recipe, "changes": changes, "usage": usage, "status": "planned",
-            })
+            return make_add_plan(api, args.workdir, "url", recipe_url(args.url))
+        proposal, usage = recipe_ai.generate_json(DRAFT_PROMPT, {
+            "brief": nonblank(args.prompt), "language": args.language,
+        })
+        return make_add_plan(api, args.workdir, "prompt", validate_draft(proposal), usage=usage)
+    plan = {"version": 1, "server": api.base, "operation": args.command, "jobs": []}
+    if languages is not None:
+        plan["translation"] = languages
+    for item in select_recipes(api, args.recipes, getattr(args, "all", False)):
+        recipe = get_recipe(api, item)
+        print(f"Planning {recipe['name']} ({recipe['slug']})", flush=True, file=sys.stderr)
+        changes, usage = propose(recipe, args, languages)
+        plan["jobs"].append({
+            "before": recipe, "changes": changes, "usage": usage, "status": "planned",
+        })
     if not plan["jobs"]:
         raise ValueError("No recipes matched")
-    path = args.workdir / f"{args.command}-{uuid4()}.json"
+    return save_plan(args.workdir, plan)
+
+
+def make_add_plan(api, workdir, source, proposal, **details):
+    job = {"source": source, "proposal": proposal, "status": "planned", **details}
+    return save_plan(workdir, {"version": 1, "server": api.base, "operation": "add", "jobs": [job]})
+
+
+def save_plan(workdir, plan):
+    path = workdir / f"{plan['operation']}-{uuid4()}.json"
     save(path, plan)
     return path, plan
 
@@ -248,7 +262,7 @@ def verify_update(before, body, observed):
         raise RuntimeError(f"Verification failed for {before['slug']}: {', '.join(changed)}")
 
 
-def apply(api, path, plan, execute):
+def apply(api, path, plan, execute, *, stream=None):
     if plan.get("version") != 1 or plan.get("server") != api.base:
         raise ValueError("Plan version or Mealie server does not match")
     operation = plan["operation"]
@@ -268,9 +282,9 @@ def apply(api, path, plan, execute):
                 raise RuntimeError(f"Recipe changed since planning: {before['slug']}. Make a fresh plan.")
 
     if not pending or not execute:
-        show(plan)
+        show(plan, stream=stream)
         if pending:
-            print("Preview only. Use --execute to write to Mealie.")
+            print("Preview only. Use --execute to write to Mealie.", file=stream)
         return
     for job in pending:
         if operation != "add":
@@ -311,4 +325,4 @@ def apply(api, path, plan, execute):
             raise RuntimeError(f"{exc}. Check Mealie and the journal before retrying: {path}") from exc
         job["status"] = "applied"
         save(path, plan)
-        print(f"Saved {observed['name']} ({observed['slug']})")
+        print(f"Saved {observed['name']} ({observed['slug']})", file=stream)

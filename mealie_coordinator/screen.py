@@ -2,13 +2,16 @@
 import asyncio
 from threading import Thread
 
-from prompt_toolkit.application import Application
+from prompt_toolkit.application import Application, get_app
 from prompt_toolkit.completion import WordCompleter
 from prompt_toolkit.document import Document
+from prompt_toolkit.filters import Condition
 from prompt_toolkit.history import InMemoryHistory
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.key_binding.bindings.scroll import scroll_page_down, scroll_page_up
-from prompt_toolkit.layout import Dimension, Float, FloatContainer, HSplit, Layout, Window
+from prompt_toolkit.layout import (
+    Dimension, Float, FloatContainer, HSplit, Layout, Window,
+)
 from prompt_toolkit.layout.controls import FormattedTextControl
 from prompt_toolkit.layout.menus import CompletionsMenu
 from prompt_toolkit.lexers import Lexer
@@ -17,12 +20,13 @@ from prompt_toolkit.styles import Style
 from prompt_toolkit.widgets import TextArea
 
 from .assistant import printable
-from .terminal import CHAT_ERRORS, COMMANDS, command, library_host, open_recipe_link
+from .terminal import CHAT_COLORS, CHAT_ERRORS, COMMANDS, command, library_host, line_style, open_recipe_link
 
 WELCOME = """Ask about recipes in your Mealie library.
 
 /search QUERY    Find recipes by keyword
 /open NUMBER     Open a search result in your browser
+/add [LANGUAGE]  Paste a recipe and review it before saving
 
 /status          Show the library and session settings
 /review PATH     Preview a saved recipe plan
@@ -34,8 +38,9 @@ def bar(text, style):
 
 
 class TranscriptLexer(Lexer):
-    def __init__(self, links):
+    def __init__(self, links, styles):
         self.links = links
+        self.styles = styles
 
     def lex_document(self, document):
         def line_tokens(row):
@@ -44,7 +49,7 @@ class TranscriptLexer(Lexer):
             if link:
                 start = link.title_start
                 return [("", line[:start]), ("class:recipe-link", line[start:])]
-            return [("", line)]
+            return [(self.styles.get(row, ""), line)]
 
         return line_tokens
 
@@ -52,12 +57,15 @@ class TranscriptLexer(Lexer):
 def build_screen(session, *, input=None, output=None):
     """Build the application without taking over the terminal yet."""
     transcript_links = {}
+    transcript_styles = {}
     transcript = TextArea(text=WELCOME, read_only=True, scrollbar=True, focus_on_click=True,
-                          lexer=TranscriptLexer(transcript_links))
+                          lexer=TranscriptLexer(transcript_links, transcript_styles))
     default_mouse_handler = transcript.control.mouse_handler
     composer = TextArea(
         prompt=[("class:accent", "  > ")],
-        height=Dimension(min=1, preferred=3, max=6),
+        height=Dimension(min=1, max=6),
+        dont_extend_height=True,
+        focus_on_click=True,
         style="class:composer",
         history=InMemoryHistory(),
         completer=WordCompleter(list(COMMANDS), sentence=True),
@@ -65,40 +73,54 @@ def build_screen(session, *, input=None, output=None):
     )
     keys = KeyBindings()
     activity = None
+    saving = "Saving recipe to Mealie…"
+    reading_recipe = "Reading pasted recipe with OpenAI…"
 
     def append(label, text, links=()):
-        current = transcript.text
-        heading = f"{current}\n\n{printable(label)}\n"
-        row_offset = heading.count("\n")
+        previous = transcript.text + "\n\n" if transcript.text else ""
+        heading = printable(label)
+        body = printable(text)
+        heading_row = previous.count("\n")
+        row_offset = heading_row + 1
+        if label == "/save" and links:
+            body = f"\n{body}\n"
+            row_offset += 1
         transcript_links.update({row_offset + link.row: link for link in links})
-        updated = heading + printable(text)
+        user_input = label in {"You", "Pasted recipe text", "Pasted edits"}
+        transcript_styles[heading_row] = "class:user-input" if user_input or label.startswith("/") else "class:reply"
+        for row, line in enumerate(body.split("\n"), heading_row + 1):
+            style = "class:user-input" if user_input else "class:error" if label == "Error" else line_style(line)
+            if style:
+                transcript_styles[row] = style
+        updated = f"{previous}{heading}\n{body}"
         transcript.buffer.set_document(Document(updated, len(updated)), bypass_readonly=True)
 
     def footer():
         if activity:
             return f"  {activity}"
-        return "  Enter send  ·  Alt+Enter newline  ·  Tab commands  ·  PgUp/PgDn scroll  ·  Ctrl+D exit"
+        if session.paste.capture:
+            count = len("\n".join(session.paste.lines).strip().splitlines())
+            collected = f"{count} {'line' if count == 1 else 'lines'} collected" if count else "Enter collect"
+            return f"  {collected}  ·  /done review  ·  /cancel discard"
+        shortcuts = "  PgUp/PgDn scroll  ·  Ctrl+D exit"
+        if get_app().output.get_size().columns >= 90:
+            shortcuts = "  Enter send  ·  Alt+Enter newline  ·  Tab commands  ·" + shortcuts
+        return shortcuts
 
-    def header():
-        return [
-            ("class:title", "  Mealie Coordinator  "),
-            ("class:header", f"  {printable(library_host(session))}  ·  Read-only"),
-        ]
-
-    def finish(label, text, links=()):
+    def finish(app, label, text, links=()):
         if text:
             append(label, text, links)
-        set_activity(None)
+        set_activity(app, None)
 
-    def set_activity(message):
+    def set_activity(app, message):
         nonlocal activity
         activity = message
         app.invalidate()
 
-    def run_request(question, loop, url):
+    def run_request(app, question, loop, url):
         def post(callback, *args):
             try:
-                loop.call_soon_threadsafe(callback, *args)
+                loop.call_soon_threadsafe(callback, app, *args)
             except RuntimeError:
                 # The terminal may have closed while the read was in flight.
                 pass
@@ -107,29 +129,46 @@ def build_screen(session, *, input=None, output=None):
             if url is not None:
                 post(finish, "Browser", open_recipe_link(url))
                 return
-            if question.startswith("/"):
+            if session.paste.capture or question.startswith("/"):
+                label = "Recipe draft" if session.paste.starts_parse(question) else question
                 result = command(session, question)
-                post(finish, question, result.text, result.links)
+                post(finish, label, result.text, result.links)
                 return
             answer = session.ask(question, progress=lambda message: post(set_activity, message))
             post(finish, "Mealie", answer)
         except CHAT_ERRORS as exc:
             post(finish, "Error", str(exc))
 
-    @keys.add("enter")
+    @keys.add("enter", filter=Condition(lambda: get_app().layout.has_focus(composer)
+                                         or get_app().layout.has_focus(transcript)))
     def submit(event):
         if event.app.layout.has_focus(transcript):
             event.app.layout.focus(composer)
             return
-        question = composer.text.strip()
-        if question in {"/quit", "/exit"}:
+        line = composer.text
+        question = line.strip()
+        capturing = session.paste.capture
+        if not capturing and question in {"/quit", "/exit"}:
             event.app.exit()
             return
-        if not question or activity:
+        if activity or (not question and not capturing):
             return
-        composer.buffer.append_to_history()
-        composer.buffer.reset()
-        if question.split(maxsplit=1)[0] in {"/search", "/open"}:
+        parsing_recipe = session.paste.starts_parse(line)
+        composer.buffer.reset(append_to_history=not capturing and not parsing_recipe)
+        if parsing_recipe:
+            start_request(line if capturing else question, reading_recipe)
+            return
+        if capturing:
+            if result := command(session, line).text:
+                append("Recipe draft", result)
+            elif question:
+                append("Pasted recipe text" if capturing == "recipe" else "Pasted edits", line)
+            return
+        name = question.split(maxsplit=1)[0]
+        if name == "/save":
+            start_request(question, saving)
+            return
+        if name in {"/search", "/open"}:
             start_request(question, "Reading your Mealie library…")
             return
         if question.startswith("/"):
@@ -138,16 +177,18 @@ def build_screen(session, *, input=None, output=None):
                 event.app.exit()
             elif result.clear:
                 transcript_links.clear()
+                transcript_styles.clear()
                 transcript.buffer.set_document(Document(result.text), bypass_readonly=True)
             else:
-                append(question, result.text)
+                append("Recipe draft" if name == "/add" else question, result.text)
             return
         append("You", question)
         start_request(question, "Waiting for OpenAI…")
 
     def start_request(question, message, *, url=None):
-        set_activity(message)
-        Thread(target=run_request, args=(question, asyncio.get_running_loop(), url), daemon=True).start()
+        app = get_app()
+        set_activity(app, message)
+        Thread(target=run_request, args=(app, question, asyncio.get_running_loop(), url), daemon=True).start()
 
     def click_recipe_link(event):
         link = transcript_links.get(event.position.y)
@@ -201,34 +242,39 @@ def build_screen(session, *, input=None, output=None):
 
     @keys.add("c-d")
     def leave(event):
-        event.app.exit()
+        if activity != saving:
+            event.app.exit()
 
+    header = [
+        ("class:title", "  Mealie Coordinator  "),
+        ("class:header", f"  {printable(library_host(session))}"),
+    ]
     body = HSplit([
         bar(header, "header"),
         Window(height=1),
         transcript,
-        bar("  Recipe question", "header"),
+        bar(lambda: "  Paste recipe text" if session.paste.capture else "  Your message", "input-label"),
         composer,
         bar(footer, "footer"),
     ])
     root = FloatContainer(content=body, floats=[Float(xcursor=True, ycursor=True, content=CompletionsMenu())])
-    app = Application(
+    return Application(
         layout=Layout(root, focused_element=composer),
         key_bindings=keys,
         style=Style.from_dict({
+            **CHAT_COLORS,
             "header": "bg:#193d3b #d5efeb",
             "title": "bg:#5bd7c4 #132c2c bold",
-            "accent": "#55c8b7 bold",
-            "composer": "bg:#182726 #e3f1ef",
-            "recipe-link": "#55c8b7 underline",
-            "footer": "#a8bbb8",
+            "accent": "#86bdff bold",
+            "input-label": "bg:#243b60 #c1dcff bold",
+            "composer": "bg:#17263d #e3efff",
+            "footer": "#ddc896",
         }),
         full_screen=True,
         mouse_support=True,
         input=input,
         output=output,
     )
-    return app
 
 
 def run_screen(session):
