@@ -26,7 +26,7 @@ FIELDS = {
     "steps": "recipeInstructions",
 }
 COMMANDS = {
-    "/add": "Paste a recipe with /add [LANGUAGE]",
+    "/add": 'Paste a recipe with /add [LANGUAGE] or /add --swedish "RECIPE"',
     "/draft": "Preview the pasted recipe draft",
     "/source": "Show the original pasted text",
     "/edit": "Edit a recipe draft field",
@@ -57,10 +57,32 @@ def parse(text, language):
     return draft, output["warnings"]
 
 
+QUOTE_ENDINGS = {
+    '"': ('"', '”'),
+    '“': ('"', '”'),
+    '”': ('"', '”'),
+    "'": ("'", '’'),
+    '‘': ("'", '’'),
+    '’': ("'", '’'),
+}
+
+
+def add_arguments(line):
+    argument = line.lstrip()[len("/add"):].lstrip(" \t").rstrip()
+    parts = argument.split(maxsplit=1)
+    if parts and parts[0] == "--swedish":
+        return "Swedish", parts[1] if len(parts) == 2 else None
+    if argument[:1] in QUOTE_ENDINGS:
+        return None, argument
+    header, separator, body = argument.partition("\n")
+    return header.strip() or None, body.strip() if separator else None
+
+
 class PasteRecipe:
     def __init__(self):
         self.capture = None
         self.lines = []
+        self.closing_quotes = ()
         self.language = None
         self.source = None
         self.draft = None
@@ -83,17 +105,32 @@ class PasteRecipe:
         return "\n".join(lines)
 
     def starts_parse(self, line):
-        return self.capture == "recipe" and line.strip() == "/done"
+        question = line.strip()
+        if self.capture == "recipe":
+            return question == "/done" or question.endswith(self.closing_quotes)
+        if self.capture or self.draft is not None:
+            return False
+        parts = question.split(maxsplit=1)
+        if len(parts) == 2 and parts[0] == "/add":
+            _, body = add_arguments(question)
+            if body is not None:
+                endings = QUOTE_ENDINGS.get(body[:1])
+                return not endings or body[1:].endswith(endings)
+        return False
 
     def collect(self, line):
         question = line.strip()
         if question == "/cancel":
             self.capture = None
             self.lines.clear()
+            self.closing_quotes = ()
             return "Input discarded. The draft is still available." if self.draft else "Paste discarded."
         if question != "/done":
-            self.lines.append(line)
-            return ""
+            if not question.endswith(self.closing_quotes):
+                self.lines.append(line)
+                return ""
+            self.lines.append(line.rstrip()[:-1])
+        self.closing_quotes = ()
         return self.finish_capture()
 
     def finish_capture(self):
@@ -151,9 +188,20 @@ class PasteRecipe:
             if self.draft is not None:
                 return "A draft is open. Use /draft to review it or /cancel to discard it."
             self.capture = "recipe"
-            self.language = argument or None
-            return ("Paste the recipe text, including any text copied from an image. "
-                    "Press Enter to collect it, then use /done to review or /cancel to discard.")
+            self.language, body = add_arguments(argument)
+            if body is None:
+                return ("Paste the recipe text, including any text copied from an image. "
+                        "Press Enter to collect it, then use /done to review or /cancel to discard.")
+            self.closing_quotes = QUOTE_ENDINGS.get(body[:1], ())
+            if self.closing_quotes:
+                body = body[1:]
+                if not body.endswith(self.closing_quotes):
+                    self.lines.append(body)
+                    return "Continue pasting. Close the quote or enter /done to review. Use /cancel to discard."
+                body = body[:-1]
+                self.closing_quotes = ()
+            self.lines.append(body)
+            return self.finish_capture()
         if name == "/edit" and not argument:
             return "Edit with /edit title TEXT, /edit description TEXT, /edit servings TEXT, /edit ingredients, or /edit steps."
         if argument and name != "/edit":

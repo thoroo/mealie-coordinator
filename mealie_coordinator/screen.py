@@ -9,6 +9,7 @@ from prompt_toolkit.filters import Condition
 from prompt_toolkit.history import InMemoryHistory
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.key_binding.bindings.scroll import scroll_page_down, scroll_page_up
+from prompt_toolkit.keys import Keys
 from prompt_toolkit.layout import (
     Dimension, Float, FloatContainer, HSplit, Layout, Window,
 )
@@ -20,6 +21,7 @@ from prompt_toolkit.styles import Style
 from prompt_toolkit.widgets import TextArea
 
 from .assistant import printable
+from .pasted_recipe import QUOTE_ENDINGS
 from .terminal import CHAT_COLORS, CHAT_ERRORS, COMMANDS, command, library_host, line_style, open_recipe_link
 
 WELCOME = """Ask about recipes in your Mealie library.
@@ -101,7 +103,8 @@ def build_screen(session, *, input=None, output=None):
         if session.paste.capture:
             count = len("\n".join(session.paste.lines).strip().splitlines())
             collected = f"{count} {'line' if count == 1 else 'lines'} collected" if count else "Enter collect"
-            return f"  {collected}  ·  /done review  ·  /cancel discard"
+            review = "Close quote or /done" if session.paste.closing_quotes else "/done review"
+            return f"  {collected}  ·  {review}  ·  /cancel discard"
         shortcuts = "  PgUp/PgDn scroll  ·  Ctrl+D exit"
         if get_app().output.get_size().columns >= 90:
             shortcuts = "  Enter send  ·  Alt+Enter newline  ·  Tab commands  ·" + shortcuts
@@ -181,6 +184,8 @@ def build_screen(session, *, input=None, output=None):
                 transcript.buffer.set_document(Document(result.text), bypass_readonly=True)
             else:
                 append("Recipe draft" if name == "/add" else question, result.text)
+                if name == "/add" and session.paste.closing_quotes and session.paste.lines[-1].strip():
+                    append("Pasted recipe text", session.paste.lines[-1])
             return
         append("You", question)
         start_request(question, "Waiting for OpenAI…")
@@ -189,6 +194,25 @@ def build_screen(session, *, input=None, output=None):
         app = get_app()
         set_activity(app, message)
         Thread(target=run_request, args=(app, question, asyncio.get_running_loop(), url), daemon=True).start()
+
+    collecting = Condition(lambda: not activity and bool(session.paste.capture))
+    waiting_for_quote = collecting & Condition(lambda: not composer.text and bool(session.paste.closing_quotes))
+
+    def close_quote(event):
+        event.app.layout.focus(composer)
+        start_request(event.data.strip(), reading_recipe)
+
+    for quote in dict.fromkeys(quote for endings in QUOTE_ENDINGS.values() for quote in endings):
+        matches_quote = Condition(lambda quote=quote: quote in session.paste.closing_quotes)
+        keys.add(quote, filter=waiting_for_quote & matches_quote)(close_quote)
+
+    @keys.add(Keys.BracketedPaste, filter=collecting)
+    def paste_into_composer(event):
+        if not composer.text and event.data.strip() in session.paste.closing_quotes:
+            close_quote(event)
+        else:
+            event.app.layout.focus(composer)
+            composer.buffer.insert_text(event.data.replace("\r\n", "\n").replace("\r", "\n"))
 
     def click_recipe_link(event):
         link = transcript_links.get(event.position.y)

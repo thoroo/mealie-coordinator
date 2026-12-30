@@ -182,6 +182,24 @@ class TerminalTests(unittest.TestCase):
             self.assertIn("prior write needs reconciliation", terminal.command(session, "/save").text)
             self.assertEqual(len(session.api.writes), 1)
 
+    def test_plain_chat_parses_quoted_add_across_input_lines(self):
+        source = "Saffranspannacotta med halloncoulis\n24 portioner\n\n¾ dl strösocker\n1. Koka."
+        first, *rest = source.split("\n")
+        for flag, language, opening, closing in (("", None, '"', '"'), (" --swedish", "Swedish", "“", "”")):
+            with self.subTest(flag=flag):
+                session = assistant.Session(Mealie())
+                lines = ["/add English", "/cancel", f"/add{flag} {opening}{first}", *rest[:-1],
+                         f"{rest[-1]}{closing}", "/source", "/quit"]
+                with patch.object(recipe_ai, "generate_json",
+                                  return_value=({**BRIEF_DRAFT, "warnings": []}, {})) as ai, \
+                        patch("builtins.input", side_effect=lines), redirect_stdout(io.StringIO()) as output:
+                    terminal.plain_chat(session)
+                ai.assert_called_once()
+                self.assertEqual(ai.call_args.args[1], {"recipeText": source, "targetLanguage": language})
+                self.assertIn("Title: Lemon soup", output.getvalue())
+                self.assertIn(source, output.getvalue())
+                self.assertEqual(session.api.writes, [])
+
 
 @unittest.skipUnless(importlib.util.find_spec("prompt_toolkit"), "terminal dependency is unavailable")
 class ScreenTests(unittest.IsolatedAsyncioTestCase):
@@ -209,6 +227,7 @@ class ScreenTests(unittest.IsolatedAsyncioTestCase):
             try:
                 pipe.send_text("/add English\r")
                 await asyncio.wait_for(wait_for_text("Paste the recipe text"), 2)
+                app.layout.focus(transcript_window)
                 pipe.send_text(f"\x1b[200~{source}\x1b[201~\r")
                 await asyncio.wait_for(wait_for_text(f"Pasted recipe text\n{source}"), 2)
                 ai.assert_not_called()
@@ -219,6 +238,34 @@ class ScreenTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(ai.call_args.args[1], {"recipeText": source, "targetLanguage": "English"})
                 ask.assert_not_called()
                 self.assertEqual(session.api.writes, [])
+                pipe.send_text("/cancel\r")
+                await asyncio.wait_for(wait_for_text("Draft discarded."), 2)
+
+                inline_source = "Saffranspannacotta\n24 portioner\n¾ dl strösocker\n1. Koka."
+                ai.return_value = ({**BRIEF_DRAFT, "name": "Saffranspannacotta", "warnings": []}, {})
+                pipe.send_text(f'\x1b[200~/add --swedish "{inline_source}"\x1b[201~\r')
+                await asyncio.wait_for(wait_for_text("Title: Saffranspannacotta"), 2)
+                self.assertEqual(ai.call_count, 2)
+                self.assertEqual(ai.call_args.args[1], {"recipeText": inline_source, "targetLanguage": "Swedish"})
+                ask.assert_not_called()
+                self.assertEqual(session.api.writes, [])
+
+                for index, (closing_input, title) in enumerate(
+                    [("”", "Halloncoulis"), ('\x1b[200~"\x1b[201~', "Saffransdessert")], 1
+                ):
+                    pipe.send_text("/cancel\r")
+                    await asyncio.wait_for(wait_for_text("Draft discarded.", index + 1), 2)
+                    ai.return_value = ({**BRIEF_DRAFT, "name": title, "warnings": []}, {})
+                    pipe.send_text(f'\x1b[200~/add --swedish "{inline_source}\x1b[201~\r')
+                    await asyncio.wait_for(wait_for_text("Continue pasting", index), 2)
+                    self.assertEqual(ai.call_count, index + 1)
+                    app.layout.focus(transcript_window)
+                    pipe.send_text(closing_input)
+                    await asyncio.wait_for(wait_for_text(f"Title: {title}"), 2)
+                    self.assertEqual(ai.call_count, index + 2)
+                    self.assertEqual(ai.call_args.args[1], {"recipeText": inline_source, "targetLanguage": "Swedish"})
+                    self.assertEqual(session.api.writes, [])
+
                 with tempfile.TemporaryDirectory() as workdir, \
                         patch.object(recipes, "PLAN_DIR", Path(workdir)), \
                         patch.object(terminal.webbrowser, "open", return_value=True) as browser:
