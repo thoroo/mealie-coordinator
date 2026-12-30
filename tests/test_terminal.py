@@ -338,6 +338,76 @@ class ScreenTests(unittest.IsolatedAsyncioTestCase):
                     task.cancel()
                     await asyncio.gather(task, return_exceptions=True)
 
+    async def test_wrapped_draft_follows_output_and_scrolls_inside_the_screen(self):
+        from prompt_toolkit.data_structures import Size
+        from prompt_toolkit.input import create_pipe_input
+        from prompt_toolkit.layout.controls import BufferControl
+        from prompt_toolkit.output.vt100 import Vt100_Output
+
+        from mealie_coordinator.screen import build_screen
+
+        rendered = io.StringIO()
+        output = Vt100_Output(rendered, lambda: Size(rows=20, columns=52), enable_cpr=False)
+        session = assistant.Session(Mealie())
+        last_step = "Serve with the raspberry coulis."
+        draft = {**BRIEF_DRAFT, "name": "Saffranspannacotta", "warnings": [], "recipeInstructions": [
+            "Let the dessert cool slightly and then refrigerate overnight before continuing."
+        ] * 8 + [last_step]}
+
+        def visible():
+            return [transcript.document.lines[row] for row in window.render_info.displayed_lines]
+
+        async def until(predicate):
+            while not predicate():
+                await asyncio.sleep(0.01)
+
+        def sees(text):
+            return window.render_info and any(text in line for line in visible())
+
+        with patch.object(recipe_ai, "generate_json", return_value=(draft, {})) as ai, create_pipe_input() as pipe:
+            app = build_screen(session, input=pipe, output=output)
+            window = next(window for window in app.layout.find_all_windows()
+                          if isinstance(window.content, BufferControl) and window.content.buffer.read_only())
+            transcript = window.content.buffer
+            task = asyncio.create_task(app.run_async())
+            try:
+                source = "Saffranspannacotta\n24 portioner\n¾ dl strösocker\n1. Koka."
+                pipe.send_text(f"\x1b[200~/add\n{source}\x1b[201~\r")
+                await asyncio.wait_for(until(lambda: sees(last_step)), 2)
+                ai.assert_called_once()
+                self.assertEqual(ai.call_args.args[1], {"recipeText": source, "targetLanguage": None})
+                bottom = window.vertical_scroll
+                y, x = window.render_info._rowcol_to_yx[window.render_info.first_visible_line(), 0]
+                pipe.send_text(f"\x1b[<64;{x + 1};{y + 1}M")
+                await asyncio.wait_for(until(lambda: window.vertical_scroll < bottom), 2)
+                pipe.send_text(f"\x1b[<65;{x + 1};{y + 1}M")
+                await asyncio.wait_for(until(lambda: window.vertical_scroll == bottom), 2)
+                pipe.send_text("\x1b[5~")
+                await asyncio.wait_for(until(lambda: sees("Title: Saffranspannacotta")), 2)
+                reading_position = window.vertical_scroll
+                pipe.send_text("/status\r")
+                await asyncio.wait_for(until(lambda: "Default translation" in transcript.text), 2)
+                self.assertEqual(window.vertical_scroll, reading_position)
+
+                pipe.send_text("unsent text\x1b")
+                await asyncio.wait_for(until(lambda: "1. Recipe import" in rendered.getvalue()), 3)
+                self.assertFalse(task.done())
+                self.assertIsNotNone(session.paste.draft)
+                pipe.send_text("\t\r")
+                await asyncio.wait_for(until(lambda: app.current_buffer.text == "unsent text"), 2)
+                self.assertEqual(window.vertical_scroll, reading_position)
+                pipe.send_text("\x03\x1b[6~")
+                await asyncio.wait_for(until(lambda: window.vertical_scroll > reading_position), 2)
+                if not sees("Default translation"):
+                    pipe.send_text("\x1b[6~")
+                await asyncio.wait_for(until(lambda: sees("Default translation")), 2)
+                pipe.send_text("/quit\r")
+                await asyncio.wait_for(task, 2)
+            finally:
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+
     async def test_full_screen_keeps_a_bracketed_paste_together_until_review(self):
         from prompt_toolkit.input import create_pipe_input
         from prompt_toolkit.layout.controls import BufferControl
@@ -481,13 +551,15 @@ class ScreenTests(unittest.IsolatedAsyncioTestCase):
                 pipe.send_text(f"\x1b[<0;{x + 1};{y + 1}M\x1b[<0;{x + 1};{y + 1}m")
                 await asyncio.wait_for(wait_for_transcript("Could not open your browser."), 2)
                 pipe.send_text("/open 2\r")
-                await asyncio.wait_for(wait_for_transcript("Opened Lentil soup"), 2)
+                await asyncio.wait_for(wait_for_text("Opened Lentil soup in your browser."), 2)
                 self.assertEqual(browser.call_args_list, [
                     call("https://mealie.example/g/home/r/carrot-soup"),
                     call("https://mealie.example/g/home/r/lentil-soup"),
                 ])
                 ask.assert_not_called()
-                pipe.send_text("What soups are there?\r")
+                row = transcript.document.lines.index("Opened Lentil soup in your browser.")
+                y, x = transcript_window.render_info._rowcol_to_yx[row, 0]
+                pipe.send_text(f"What soups \x1b[<0;{x + 1};{y + 1}M\x1b[<0;{x + 1};{y + 1}mare there?\r")
                 await asyncio.wait_for(started.wait(), 2)
                 await asyncio.wait_for(wait_for_transcript("Two soups in your library."), 2)
                 ask.assert_called_once()

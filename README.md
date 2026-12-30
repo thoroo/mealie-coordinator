@@ -50,7 +50,7 @@ python3 -m mealie_coordinator
 python3 -m mealie_coordinator ask "What soups are in my collection?"
 ```
 
-Ask follow-ups in the same session, such as “Which of those use lentils?” Press Enter to send, Alt+Enter to add a line, and Tab to complete slash commands. Use Page Up and Page Down to scroll the transcript.
+Ask follow-ups in the same session, such as “Which of those use lentils?” Press Enter to send, Alt+Enter to add a line, and Tab to complete slash commands. The transcript follows new replies while you’re at the bottom. Scroll inside the transcript with the mouse wheel or Page Up and Page Down. Use Ctrl+Home and Ctrl+End to jump to either end.
 
 The intro screen starts a new conversation when you submit a message or command. Press Esc to return to the intro and start another chat, or select an earlier chat by clicking it or pressing Tab and Enter. Each chat keeps its own transcript, recipe draft, and unsent message while the app stays open. Use `/quit` or Ctrl+D to exit.
 

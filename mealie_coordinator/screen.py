@@ -9,7 +9,7 @@ from prompt_toolkit.document import Document
 from prompt_toolkit.filters import Condition
 from prompt_toolkit.history import InMemoryHistory
 from prompt_toolkit.key_binding import KeyBindings
-from prompt_toolkit.key_binding.bindings.scroll import scroll_page_down, scroll_page_up
+from prompt_toolkit.key_binding.bindings.scroll import scroll_page_up
 from prompt_toolkit.keys import Keys
 from prompt_toolkit.layout import (
     ConditionalContainer, Dimension, DynamicContainer, Float, FloatContainer, HSplit, Layout, ScrollablePane, Window,
@@ -90,7 +90,7 @@ def build_chat(session, *, start_chat, quit_app, chat_list):
     transcript_links = {}
     transcript_styles = {}
     is_intro = Condition(lambda: not view.title)
-    transcript = TextArea(text=WELCOME, read_only=True, scrollbar=True, focus_on_click=True, focusable=~is_intro,
+    transcript = TextArea(text=WELCOME, read_only=True, focusable=~is_intro,
                           lexer=TranscriptLexer(transcript_links, transcript_styles))
     default_mouse_handler = transcript.control.mouse_handler
     composer = TextArea(
@@ -105,6 +105,7 @@ def build_chat(session, *, start_chat, quit_app, chat_list):
     )
     keys = KeyBindings()
     activity = None
+    following = True
     saving = "Saving recipe to Mealie…"
     reading_recipe = "Reading pasted recipe with OpenAI…"
 
@@ -125,7 +126,36 @@ def build_chat(session, *, start_chat, quit_app, chat_list):
             if style:
                 transcript_styles[row] = style
         updated = f"{previous}{heading}\n{body}"
-        transcript.buffer.set_document(Document(updated, len(updated)), bypass_readonly=True)
+        cursor = len(updated) if following else transcript.buffer.cursor_position
+        transcript.buffer.set_document(Document(updated, cursor), bypass_readonly=True)
+
+    def follow_latest():
+        nonlocal following
+        following = True
+        transcript.buffer.cursor_position = len(transcript.text)
+
+    def scroll_to_row(row):
+        nonlocal following
+        window = transcript.window
+        info = window.render_info
+        if info is None or info.window_height == 0:
+            return
+        # A wrapped line can occupy several screen rows. Use its rendered height
+        # when finding the last page, even if the buffer has few logical lines.
+        height = 0
+        last_page = info.ui_content.line_count - 1
+        for index in range(last_page, -1, -1):
+            height += info.get_height_for_line(index)
+            if height > info.window_height:
+                break
+            last_page = index
+        if row >= last_page:
+            follow_latest()
+        else:
+            following = False
+            row = max(0, row)
+            transcript.buffer.cursor_position = transcript.document.translate_row_col_to_index(row, 0)
+            window.vertical_scroll = row
 
     def footer():
         if activity:
@@ -217,6 +247,7 @@ def build_chat(session, *, start_chat, quit_app, chat_list):
                 transcript_links.clear()
                 transcript_styles.clear()
                 transcript.buffer.set_document(Document(result.text), bypass_readonly=True)
+                follow_latest()
             else:
                 append("Recipe draft" if name == "/add" else question, result.text)
                 if name == "/add" and session.paste.closing_quotes and session.paste.lines[-1].strip():
@@ -250,6 +281,10 @@ def build_chat(session, *, start_chat, quit_app, chat_list):
             composer.buffer.insert_text(event.data.replace("\r\n", "\n").replace("\r", "\n"))
 
     def click_recipe_link(event):
+        if event.event_type in (MouseEventType.SCROLL_UP, MouseEventType.SCROLL_DOWN):
+            direction = -1 if event.event_type == MouseEventType.SCROLL_UP else 1
+            scroll_to_row(transcript.window.vertical_scroll + direction)
+            return None
         link = transcript_links.get(event.position.y)
         if (link and not activity and event.button == MouseButton.LEFT
                 and event.event_type == MouseEventType.MOUSE_UP):
@@ -291,15 +326,25 @@ def build_chat(session, *, start_chat, quit_app, chat_list):
 
     @keys.add("pageup", filter=~is_intro)
     def previous_page(event):
+        nonlocal following
+        following = False
         event.app.layout.focus(transcript)
         scroll_page_up(event)
         event.app.layout.focus(composer)
 
     @keys.add("pagedown", filter=~is_intro)
     def next_page(event):
-        event.app.layout.focus(transcript)
-        scroll_page_down(event)
-        event.app.layout.focus(composer)
+        info = transcript.window.render_info
+        if info and info.displayed_lines:
+            scroll_to_row(max(info.last_visible_line(), transcript.window.vertical_scroll + 1))
+
+    @keys.add("c-home", filter=~is_intro)
+    def transcript_start(event):
+        scroll_to_row(0)
+
+    @keys.add("c-end", filter=~is_intro)
+    def transcript_end(event):
+        follow_latest()
 
     @keys.add("c-c")
     def reset_composer(event):
