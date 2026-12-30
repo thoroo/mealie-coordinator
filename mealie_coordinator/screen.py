@@ -86,7 +86,8 @@ def build_screen(session, *, input=None, output=None):
         ]
 
     def finish(label, text, links=()):
-        append(label, text, links)
+        if text:
+            append(label, text, links)
         set_activity(None)
 
     def set_activity(message):
@@ -104,7 +105,7 @@ def build_screen(session, *, input=None, output=None):
 
         try:
             if url is not None:
-                post(finish, "Browser", open_recipe_link(url, question))
+                post(finish, "Browser", open_recipe_link(url))
                 return
             if question.startswith("/"):
                 result = command(session, question)
@@ -154,7 +155,7 @@ def build_screen(session, *, input=None, output=None):
                 and event.event_type == MouseEventType.MOUSE_UP):
             line = transcript.buffer.document.lines[event.position.y]
             if link.title_start <= event.position.x < len(line):
-                start_request(line[link.title_start:], "Opening recipe…", url=link.url)
+                start_request("", "Opening recipe…", url=link.url)
                 return None
         return default_mouse_handler(event)
 

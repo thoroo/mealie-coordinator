@@ -157,7 +157,7 @@ class ScreenTests(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(session, "ask", side_effect=answer) as ask, \
                 patch.object(session.api, "call", return_value={"groupSlug": "home"}), \
-                patch.object(terminal.webbrowser, "open", return_value=True) as browser, \
+                patch.object(terminal.webbrowser, "open", side_effect=[False, True]) as browser, \
                 create_pipe_input() as pipe:
             app = build_screen(session, input=pipe, output=output)
             transcript_window = next(
@@ -178,7 +178,7 @@ class ScreenTests(unittest.IsolatedAsyncioTestCase):
                 row = transcript.document.lines.index("1. Carrot soup")
                 y, x = transcript_window.render_info._rowcol_to_yx[row, 3]
                 pipe.send_text(f"\x1b[<0;{x + 1};{y + 1}M\x1b[<0;{x + 1};{y + 1}m")
-                await asyncio.wait_for(wait_for_transcript("Opened Carrot soup"), 2)
+                await asyncio.wait_for(wait_for_transcript("Could not open your browser."), 2)
                 pipe.send_text("/open 2\r")
                 await asyncio.wait_for(wait_for_transcript("Opened Lentil soup"), 2)
                 self.assertEqual(browser.call_args_list, [

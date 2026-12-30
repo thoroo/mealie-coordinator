@@ -105,10 +105,10 @@ def open_recipe(session, argument):
     return CommandResult(open_recipe_link(url, item["name"]))
 
 
-def open_recipe_link(url, title):
+def open_recipe_link(url, title=None):
     try:
         if webbrowser.open(url):
-            return f"Opened {title} in your browser."
+            return f"Opened {title} in your browser." if title else ""
     except (OSError, webbrowser.Error):
         pass
     return f"Could not open your browser. Open this URL: {url}"
