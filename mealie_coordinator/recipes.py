@@ -9,8 +9,9 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from . import recipe_ai
+from . import recipe_ai, shared_labels
 from .recipe_content import recipe_content
+from .recipe_search import filter_recipes
 from .storage import save
 
 PLAN_DIR = Path("coordinator-data")
@@ -82,10 +83,12 @@ def import_body(source, proposal):
     return {**options, "data": json.dumps(schema, ensure_ascii=False)}
 
 
-def select_recipes(api, selectors, every=False):
+def select_recipes(api, selectors, every=False, *, search=None, tag=None, category=None):
     inventory = list(api.items("recipes"))
     if every:
         return inventory
+    if any((search, tag, category)):
+        return list(filter_recipes(inventory, search or "", tag=tag, category=category))
     lookup = {str(item[key]): item for item in inventory for key in ("id", "slug")}
     missing = [selector for selector in selectors if selector not in lookup]
     if missing:
@@ -139,15 +142,27 @@ def ingredient_rows(recipe, args):
     return rows
 
 
-def propose(recipe, args, languages=None):
-    if args.command == "translate":
-        fields = recipe_ai.text_slots(recipe)
-        source = {key: value for key, (_, value) in fields.items()}
-        translated, usage = recipe_ai.translate(
-            source, languages["targetLanguage"], source_language=languages["sourceLanguage"],
-        )
-        return recipe_ai.translation_patch(recipe, fields, translated), usage
+def propose_translation(recipe, languages, catalog, translated_names):
+    fields = recipe_ai.text_slots(recipe)
+    labels = {
+        key: entry["name"] for key, _, _, entry in shared_labels.shared_names(recipe)
+        if key not in translated_names
+    }
+    source = {key: value for key, (_, value) in fields.items()}
+    source.update(labels)
+    translated, usage = recipe_ai.translate(
+        source, languages["targetLanguage"], source_language=languages["sourceLanguage"],
+    )
+    recipe_ai.validate_translation(source, translated)
+    changes = recipe_ai.translation_patch(recipe, fields, translated)
+    translated_names.update({key: translated[key].strip() for key in labels})
+    links = shared_labels.plan_links(recipe, catalog, translated_names)
+    if links:
+        shared_labels.validate_links(recipe, links, catalog)
+    return changes, usage, links
 
+
+def propose(recipe, args):
     if args.command == "description":
         if args.text is not None:
             value, usage = {"description": args.text}, None
@@ -170,13 +185,23 @@ def make_plan(api, args, languages=None):
     plan = {"version": 1, "server": api.base, "operation": args.command, "jobs": []}
     if languages is not None:
         plan["translation"] = languages
-    for item in select_recipes(api, args.recipes, getattr(args, "all", False)):
+    selection = {}
+    if args.command == "translate":
+        selection = {"every": args.all, "search": args.search, "tag": args.tag, "category": args.category}
+    catalog = shared_labels.Catalog(api)
+    translated_names = {}
+    for item in select_recipes(api, args.recipes, **selection):
         recipe = get_recipe(api, item)
         print(f"Planning {recipe['name']} ({recipe['slug']})", flush=True, file=sys.stderr)
-        changes, usage = propose(recipe, args, languages)
-        plan["jobs"].append({
-            "before": recipe, "changes": changes, "usage": usage, "status": "planned",
-        })
+        if args.command == "translate":
+            changes, usage, links = propose_translation(recipe, languages, catalog, translated_names)
+        else:
+            changes, usage = propose(recipe, args)
+            links = []
+        job = {"before": recipe, "changes": changes, "usage": usage, "status": "planned"}
+        if links:
+            job["sharedLinks"] = links
+        plan["jobs"].append(job)
     if not plan["jobs"]:
         raise ValueError("No recipes matched")
     return save_plan(args.workdir, plan)
@@ -200,11 +225,19 @@ def normalized(recipe):
         result.pop(key, None)
     for ingredient in result.get("recipeIngredient") or []:
         ingredient.pop("display", None)
+        food = ingredient.get("food")
+        if isinstance(food, dict):
+            food.pop("recipeCount", None)
+        reference = ingredient.get("referencedRecipe")
+        if isinstance(reference, dict) and reference.get("id"):
+            ingredient["referencedRecipe"] = {"id": reference["id"]}
     for step in result.get("recipeInstructions") or []:
         step.pop("id", None)
     for key in ("tags", "recipeCategory", "tools"):
         if isinstance(result.get(key), list):
             result[key] = sorted(result[key], key=lambda item: item.get("id", ""))
+            for item in result[key]:
+                item.pop("recipeCount", None)
     return result
 
 
@@ -221,8 +254,13 @@ def show(plan, *, stream=None):
             continue
         before, changes = job["before"], job["changes"]
         print(f"{before['name']} ({before['slug']}) [{job['status']}]", file=stream)
+        links = job.get("sharedLinks", [])
+        for link in links:
+            action = f"link to existing {link['id']}" if link["id"] else "create and link"
+            print(f"  {link['kind'].capitalize()} {link['source']} → {link['name']} ({action})", file=stream)
         if not changes:
-            print("  No changes", file=stream)
+            if not links:
+                print("  No changes", file=stream)
             continue
         old = {key: before.get(key) for key in changes}
         new = {**old, **changes}
@@ -324,6 +362,7 @@ def apply(api, path, plan, execute, *, stream=None):
         raise ValueError("Plan version or Mealie server does not match")
     operation = plan["operation"]
     jobs = plan["jobs"]
+    catalog = shared_labels.Catalog(api)
     if any(job["status"] not in ("planned", "applied", "unchanged") for job in jobs):
         raise RuntimeError(f"A prior write needs reconciliation in Mealie: {path}")
 
@@ -333,8 +372,13 @@ def apply(api, path, plan, execute, *, stream=None):
             import_body(job["source"], job["proposal"])
         else:
             before, changes = job["before"], job["changes"]
+            links = job.get("sharedLinks", [])
             if changes.keys() - UPDATE_FIELDS[operation]:
                 raise ValueError("Unexpected fields in plan")
+            if links:
+                if operation != "translate":
+                    raise ValueError("Unexpected shared label links in plan")
+                shared_labels.validate_links(before, links, catalog)
             if normalized(get_recipe(api, before)) != normalized(before):
                 raise RuntimeError(f"Recipe changed since planning: {before['slug']}. Make a fresh plan.")
 
@@ -346,7 +390,8 @@ def apply(api, path, plan, execute, *, stream=None):
     for job in pending:
         if operation != "add":
             before, changes = job["before"], job["changes"]
-            if not changes:
+            links = job.get("sharedLinks", [])
+            if not changes and not links:
                 job["status"] = "unchanged"
                 save(path, plan)
                 continue
@@ -371,7 +416,10 @@ def apply(api, path, plan, execute, *, stream=None):
                     observed = interpret_pasted_ingredients(api, observed, job)
                     job["after"] = observed
             else:
-                body = patch_body(changes)
+                linked_fields = {link["path"][0] for link in links}
+                body = patch_body({**{field: before[field] for field in linked_fields}, **changes})
+                if links:
+                    shared_labels.link_entries(body, links, [catalog.resolve(link, create=True) for link in links])
                 result = api.call("PATCH", api.path("recipes", before["slug"]), body)
                 slug = result.get("slug") if isinstance(result, dict) and result.get("id") == before["id"] else None
                 if not slug and "name" in body:

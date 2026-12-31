@@ -36,6 +36,9 @@ def parse_args(argv):
     translate = plan_command("translate", "Plan translation for one or more recipes")
     translate.add_argument("recipes", nargs="*", metavar="RECIPE", help="Recipe slugs or UUIDs")
     translate.add_argument("--all", action="store_true", help="Select every visible recipe")
+    translate.add_argument("--search", type=nonempty_argument, help="Filter by recipe search text")
+    translate.add_argument("--tag", type=nonempty_argument, help="Filter by exact tag name or slug")
+    translate.add_argument("--category", type=nonempty_argument, help="Filter by exact category name or slug")
     translate.add_argument("--target-language", "--language", type=nonempty_argument,
                            help="Output language (falls back to the prompt or configuration)")
     translate.add_argument("--source-language", type=nonempty_argument,
@@ -73,8 +76,10 @@ def parse_args(argv):
     write.add_argument("--execute", action="store_true", help="Write the reviewed plan to Mealie")
 
     args = parser.parse_args(argv)
-    if args.command == "translate" and bool(args.recipes) == args.all:
-        translate.error("provide recipe slugs or UUIDs, or use --all")
+    if args.command == "translate":
+        filtered = any((args.search, args.tag, args.category))
+        if sum((bool(args.recipes), args.all, filtered)) != 1:
+            translate.error("provide recipe slugs or UUIDs, --all, or filters (--search, --tag, --category)")
     if args.command == "add" and args.language is not None and args.prompt is None:
         add.error("--language is for --prompt")
     return args

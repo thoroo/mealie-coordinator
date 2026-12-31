@@ -76,16 +76,20 @@ Natural-language chat reads recipe summaries and details from Mealie and sends r
 
 ## Recipes
 
-Find a slug or UUID with `python3 -m mealie_coordinator list --search soup`. Translation detects the source language by default. To use English as your default target, set `MEALIE_DEFAULT_TRANSLATION_LANGUAGE=English` in `.env`. If the target is missing, the CLI warns and exits without creating a plan. Explicit arguments take precedence over languages in a prompt, which take precedence over the configured default. A prompt sets languages for the whole plan. Translation preserves quantities, units, and shared food links. Use `--all` to select the entire visible collection.
+Find a slug or UUID with `python3 -m mealie_coordinator list --search soup`. Select explicit recipes, use `--all` for the visible collection, or combine `--search`, `--tag`, and `--category` to select recipes that match every supplied filter. Filters work like chat search. Tags and categories match names or slugs without regard to case.
 
 ```bash
 python3 -m mealie_coordinator translate carrot-soup
 python3 -m mealie_coordinator translate carrot-soup lentil-stew --target-language English
 python3 -m mealie_coordinator translate carrot-soup --source-language auto --language English
 python3 -m mealie_coordinator translate carrot-soup --prompt 'Translate into English'
+python3 -m mealie_coordinator translate --all --target-language Swedish
+python3 -m mealie_coordinator translate --search soup --tag Weeknight --category Dinner --target-language Swedish
 ```
 
-`--language` is an alias for `--target-language`. Use `--source-language auto` to explicitly request source detection.
+Translation detects the source language by default. Use `--source-language auto` to explicitly request source detection. `--language` is an alias for `--target-language`. Set `MEALIE_DEFAULT_TRANSLATION_LANGUAGE=English` in `.env` to supply a default. Explicit arguments take precedence over languages in a prompt, which take precedence over the configured default. A prompt sets languages for the whole plan. If the target is missing, the CLI warns and exits without creating a plan.
+
+The preview lists the selected recipes, their proposed text changes, and how translated foods, tags, and categories will be linked. Applying the plan reuses matching catalog entries or creates them, then updates the selected recipes' links. The original shared entries stay available to other recipes. Quantities, units, and linked recipe IDs are preserved. Mealie may change a recipe's URL slug when its title changes.
 
 ```bash
 python3 -m mealie_coordinator description carrot-soup --text 'A creamy carrot soup with ginger.'

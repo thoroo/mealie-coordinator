@@ -27,6 +27,11 @@ TRANS={"name":"Morotssoppa","description":"En soppa","recipeYield":"4 portioner"
        "recipeInstructions/0/text":"Koka i 10 minuter.","notes/0/title":"Tips","notes/0/text":"Servera varm."}
 
 
+def translate_with_shared_names(values, *_args, **_kwargs):
+    shared = {key: value for key, value in values.items() if key.startswith("shared/")}
+    return {**TRANS, **shared}, {}
+
+
 BRIEF_DRAFT = {
     "name": "Lemon soup", "description": "Lentils with lemon.", "recipeYield": "4 servings",
     "recipeIngredient": ["1 cup lentils", "1 lemon"],
@@ -40,14 +45,15 @@ class Mealie:
     def __init__(self):
         other = {**copy.deepcopy(RECIPE), "id": "second", "slug": "lentil-soup", "name": "Lentil soup"}
         self.recipes = {"carrot-soup": copy.deepcopy(RECIPE), "lentil-soup": other}
+        self.catalog = {"foods": [], "organizers/tags": [], "organizers/categories": []}
         self.writes = []
         self.parser_requests = []
         self.parsed_ingredients = []
         self.fail_write = False
 
     def items(self, kind):
-        assert kind == "recipes"
-        return iter(copy.deepcopy(list(self.recipes.values())))
+        entries = list(self.recipes.values()) if kind == "recipes" else self.catalog[kind]
+        return iter(copy.deepcopy(entries))
 
     def get(self, kind, slug):
         assert kind == "recipes"
@@ -65,6 +71,11 @@ class Mealie:
         self.writes.append((method, path, copy.deepcopy(body)))
         if self.fail_write:
             raise RuntimeError("Connection lost")
+        if method == "POST" and path.removeprefix("/api/") in self.catalog:
+            entries = self.catalog[path.removeprefix("/api/")]
+            entry = {"id": f"new-{path.rsplit('/', 1)[-1]}-{len(entries)}", **body}
+            entries.append(entry)
+            return copy.deepcopy(entry)
         if method == "POST":
             imported = json.loads(body["data"]) if "data" in body else BRIEF_DRAFT
             self.recipes["lemon-soup"] = {
@@ -140,7 +151,7 @@ class CoordinatorTests(unittest.TestCase):
         self.assertIn("carrot-soup", output)
         self.assertNotIn("lentil-soup", output)
 
-        with patch.object(recipe_ai, "translate", return_value=(TRANS, {})) as ai:
+        with patch.object(recipe_ai, "translate", side_effect=translate_with_shared_names) as ai:
             plan = self.plan("translate", "carrot-soup", RECIPE["id"], "second", "--language", "German")
         self.assertEqual(ai.call_count, 2)
         self.assertEqual(ai.call_args.args[-1], "German")
@@ -153,6 +164,77 @@ class CoordinatorTests(unittest.TestCase):
         self.run_cli("apply", str(plan), "--execute")
         self.assertEqual(len(self.api.writes), 2)
         self.assertEqual(self.api.recipes["morotssoppa"]["id"], RECIPE["id"])
+
+    def test_filtered_translation_relinks_shared_labels_without_editing_other_recipes(self):
+        tag = {"id": "tag", "name": "Weeknight", "slug": "weeknight"}
+        category = {"id": "category", "name": "Dinner", "slug": "dinner"}
+        carrot = RECIPE["recipeIngredient"][0]["food"]
+        morot = {"id": "translated-food", "name": "Morot"}
+        self.api.catalog = {
+            "foods": [carrot, morot], "organizers/tags": [tag], "organizers/categories": [category],
+        }
+        for recipe in self.api.recipes.values():
+            recipe.update(tags=[tag], recipeCategory=[category])
+        original_other = copy.deepcopy(self.api.recipes["lentil-soup"])
+        selected = self.api.recipes["carrot-soup"]
+        selected["recipeIngredient"][0]["referencedRecipe"] = {"id": "second", "slug": "lentil-soup"}
+        original_ingredient = copy.deepcopy(selected["recipeIngredient"][0])
+        model_output = {
+            **TRANS, f"shared/food/{FOOD_ID}": "Morot", "shared/tag/tag": "Vardag",
+            "shared/category/category": "Middag",
+        }
+        with patch.object(recipe_ai, "translate", return_value=(model_output, {})) as ai:
+            plan = self.plan("translate", "--search", "CARROT", "--tag", "weeknight",
+                             "--category", "DINNER", "--language", "Swedish")
+        ai.assert_called_once()
+        self.assertEqual(ai.call_args.args[0]["shared/category/category"], "Dinner")
+        output, _ = self.run_cli("apply", str(plan))
+        self.assertIn("Carrot soup (carrot-soup)", output)
+        self.assertNotIn("Lentil soup (lentil-soup)", output)
+        self.assertIn("Food Carrot → Morot (link to existing translated-food)", output)
+        self.assertIn("Tag Weeknight → Vardag (create and link)", output)
+        self.assertIn("Category Dinner → Middag (create and link)", output)
+        self.assertEqual(self.api.writes, [])
+
+        morot["name"] = "Renamed after planning"
+        _, error = self.run_cli("apply", str(plan), "--execute", status=1)
+        self.assertIn("changed since planning", error)
+        self.assertEqual(self.api.writes, [])
+        morot["name"] = "Morot"
+
+        self.run_cli("apply", str(plan), "--execute")
+        updated = self.api.recipes["morotssoppa"]
+        self.assertEqual(updated["tags"], [self.api.catalog["organizers/tags"][1]])
+        self.assertEqual(updated["recipeCategory"], [self.api.catalog["organizers/categories"][1]])
+        self.assertEqual(updated["recipeIngredient"][0]["food"], morot)
+        for field in ("quantity", "unit", "referenceId", "referencedRecipe"):
+            self.assertEqual(updated["recipeIngredient"][0][field], original_ingredient[field])
+        self.assertEqual(self.api.recipes["lentil-soup"], original_other)
+        self.assertEqual([write[:2] for write in self.api.writes], [
+            ("POST", "/api/organizers/tags"), ("POST", "/api/organizers/categories"),
+            ("PATCH", "/api/recipes/carrot-soup"),
+        ])
+
+    def test_all_translation_reuses_new_food_across_the_batch(self):
+        food_key = f"shared/food/{FOOD_ID}"
+
+        def model(values, *_args, **_kwargs):
+            translated = dict(values)
+            if food_key in values:
+                translated[food_key] = "Morot"
+            return translated, {}
+
+        with patch.object(recipe_ai, "translate", side_effect=model) as ai:
+            plan = self.plan("translate", "--all", "--language", "Swedish")
+        self.assertEqual(ai.call_count, 2)
+        self.assertNotIn(food_key, ai.call_args_list[1].args[0])
+        self.run_cli("apply", str(plan), "--execute")
+        self.assertEqual(self.api.writes[0], ("POST", "/api/foods", {"name": "Morot"}))
+        self.assertEqual(len(self.api.writes), 3)
+        for recipe in self.api.recipes.values():
+            self.assertEqual(recipe["recipeIngredient"][0]["food"], self.api.catalog["foods"][0])
+        self.run_cli("apply", str(plan), "--execute")
+        self.assertEqual(len(self.api.writes), 3)
 
     def test_description_and_ingredient_edits(self):
         plan = self.plan("description", "carrot-soup", "--text", "Ginger and carrot soup.")
@@ -188,7 +270,7 @@ class CoordinatorTests(unittest.TestCase):
     def test_translation_default_is_loaded_from_dotenv(self):
         env_file = Path(self.workdir) / ".env"
         env_file.write_text("MEALIE_DEFAULT_TRANSLATION_LANGUAGE=French\n", encoding="utf-8")
-        with patch.dict(os.environ, {}, clear=True), patch.object(recipe_ai, "translate", return_value=(TRANS, {})) as ai:
+        with patch.dict(os.environ, {}, clear=True), patch.object(recipe_ai, "translate", side_effect=translate_with_shared_names) as ai:
             path = self.plan("--env-file", str(env_file), "translate", "carrot-soup")
         ai.assert_called_once()
         self.assertEqual(ai.call_args.args[-1], "French")
@@ -200,7 +282,7 @@ class CoordinatorTests(unittest.TestCase):
         selected = {"sourceLanguage": "Italian", "targetLanguage": "German"}
         with patch.dict(os.environ, {"MEALIE_DEFAULT_TRANSLATION_LANGUAGE": "French"}), \
                 patch.object(recipe_ai, "generate_json", return_value=(selected, {})) as resolve, \
-                patch.object(recipe_ai, "translate", return_value=(TRANS, {})) as translate:
+                patch.object(recipe_ai, "translate", side_effect=translate_with_shared_names) as translate:
             path = self.plan("translate", "carrot-soup", "lentil-soup", "--prompt", brief)
         resolve.assert_called_once()
         self.assertEqual(resolve.call_args.args[1], {"request": brief})
@@ -211,7 +293,7 @@ class CoordinatorTests(unittest.TestCase):
         self.assertEqual(storage.read(path)["translation"], selected)
 
         with patch.object(recipe_ai, "generate_json", return_value=(selected, {})), \
-                patch.object(recipe_ai, "translate", return_value=(TRANS, {})) as translate:
+                patch.object(recipe_ai, "translate", side_effect=translate_with_shared_names) as translate:
             path = self.plan("translate", "carrot-soup", "--prompt", brief, "--target-language", "French")
         self.assertEqual(translate.call_args.args[-1], "French")
         self.assertEqual(translate.call_args.kwargs["source_language"], "Italian")
@@ -257,7 +339,8 @@ class CoordinatorTests(unittest.TestCase):
             {**TRANS, "extra": "unexpected"},
             {**TRANS, "description": "En soppa https://example.com"},
         ):
-            with self.subTest(changed=changed), patch.object(recipe_ai, "translate", return_value=(changed, {})):
+            reply = {**changed, f"shared/food/{FOOD_ID}": "Carrot"}
+            with self.subTest(changed=changed), patch.object(recipe_ai, "translate", return_value=(reply, {})):
                 self.run_cli("translate", "carrot-soup", "--target-language", "Swedish", "--workdir", self.workdir, status=1)
         self.assertEqual(list(Path(self.workdir).iterdir()), [])
         self.assertEqual(self.api.writes, [])

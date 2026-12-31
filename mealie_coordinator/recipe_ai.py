@@ -144,7 +144,7 @@ def text_slots(recipe):
 
 
 def translation_patch(recipe, slots, translations):
-    validate_translation({key: value for key, (_, value) in slots.items()}, translations)
+    """Apply validated translations to the recipe's text slots."""
     draft = copy.deepcopy(recipe)
     for key, (path, _) in slots.items():
         node = draft
