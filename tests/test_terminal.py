@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import call, patch
 
 from mealie_coordinator import assistant, cli, recipe_ai, recipes, terminal
+from tests.test_assistant import answer_reply, tool_reply
 from tests.test_coordinator import BRIEF_DRAFT, Mealie
 
 
@@ -50,6 +51,161 @@ class TerminalTests(unittest.TestCase):
             terminal.command(session, "/clear")
             self.assertIn("first", terminal.command(session, "/open 1").text)
         browser.assert_not_called()
+
+    def test_search_filters_paginate_with_stable_numbers_and_links(self):
+        api = Mealie()
+        common = {
+            "tags": [{"name": "Weeknight Meals", "slug": "weeknight-meals"}],
+            "recipeCategory": [{"name": "Dinner", "slug": "dinner"}],
+            "performTimeSeconds": 1800,
+        }
+        api.recipes = {
+            f"soup-{number}": {**common, "slug": f"soup-{number}", "name": f"Soup {number}"}
+            for number in range(1, 17)
+        }
+        api.recipes.update({
+            "slow": {**common, "slug": "slow", "name": "Slow soup", "performTimeSeconds": 1801},
+            "untagged": {**common, "slug": "untagged", "name": "Untagged soup", "tags": []},
+            "starter": {**common, "slug": "starter", "name": "Starter soup", "recipeCategory": []},
+            "salad": {**common, "slug": "salad", "name": "Salad"},
+        })
+        session = assistant.Session(api)
+        with patch.object(api, "items", wraps=api.items) as inventory, \
+                patch.object(assistant.client, "request") as request, \
+                patch.object(terminal.webbrowser, "open", return_value=True) as browser:
+            self.assertIn("find recipes first", terminal.command(session, "/more").text)
+            first = terminal.command(
+                session, '/search soup --tag "WEEKNIGHT MEALS" --category dinner --max-cook-time 30',
+            )
+            self.assertIn("Showing 1–15 of 16 matches", first.text)
+            self.assertIn("15. Soup 15", first.text)
+            api.recipes.pop("soup-1")
+            second = terminal.command(session, "/more")
+            self.assertIn("16. Soup 16", second.text)
+            self.assertIn("No more matching recipes", second.text)
+            self.assertEqual(second.links, (
+                terminal.RecipeLink(0, 4, "https://mealie.example/g/home/r/soup-16"),
+            ))
+            self.assertIn("Opened Soup 1", terminal.command(session, "/open 1").text)
+            self.assertIn("Opened Soup 16", terminal.command(session, "/open 16").text)
+            self.assertIn("No more matching recipes", terminal.command(session, "/more").text)
+            inventory.assert_called_once_with("recipes")
+            request.assert_not_called()
+            self.assertEqual(browser.call_args_list, [
+                call("https://mealie.example/g/home/r/soup-1"),
+                call("https://mealie.example/g/home/r/soup-16"),
+            ])
+            terminal.command(session, "/clear")
+            self.assertIn("find recipes first", terminal.command(session, "/more").text)
+
+    def test_filter_only_search_accepts_legacy_times_and_rejects_invalid_filters(self):
+        api = Mealie()
+        api.recipes["carrot-soup"].update(performTime="PT30M")
+        api.recipes["lentil-soup"].update(cookTime="1 hour 5 minutes")
+        api.recipes["unknown"] = {"slug": "unknown", "name": "Unknown", "totalTimeSeconds": 600}
+        session = assistant.Session(api)
+        result = terminal.command(session, "/search --max-cook-time 64")
+        self.assertIn("1. Carrot soup", result.text)
+        self.assertNotIn("Lentil soup", result.text)
+        self.assertNotIn("Unknown", result.text)
+        self.assertIn("2. Lentil soup", terminal.command(session, "/search --max-cook-time 65").text)
+        for invalid in ("--tag", '--category ""', "--max-cook-time -1",
+                        "--max-cook-time quick", "--unknown value"):
+            with self.subTest(invalid=invalid):
+                self.assertIn("Usage: /search", terminal.command(session, f"/search {invalid}").text)
+
+    def test_plain_chat_mixes_natural_language_search_actions_and_slash_commands(self):
+        api = Mealie()
+        for recipe in api.recipes.values():
+            recipe.update(tags=[{"name": "Weeknight Meals"}], performTimeSeconds=1800)
+        api.recipes["slow-soup"] = {
+            "slug": "slow-soup", "name": "Slow soup", "tags": [{"name": "Weeknight Meals"}],
+            "performTimeSeconds": 1801,
+        }
+        replies = [
+            tool_reply("browse_recipes", {"query": "soup", "tag": "Weeknight Meals", "max_cook_time": True}),
+            tool_reply("browse_recipes", {"query": "soup", "tag": "Weeknight Meals", "max_cook_time": 30}),
+            tool_reply("open_result", {"number": 2}),
+            tool_reply("browse_more", {}),
+        ]
+        inputs = [
+            "Show me soups tagged Weeknight Meals that need half an hour or less of cooking",
+            "/more", "Open result two in my browser", "/open 1",
+            '/search soup --tag "Weeknight Meals" --max-cook-time 30', "Next page please", "/quit",
+        ]
+        with patch.dict(terminal.os.environ, {"OPENAI_API_KEY": "dummy"}), \
+                patch.object(terminal, "PAGE_SIZE", 1), \
+                patch.object(assistant.client, "request", side_effect=replies) as model, \
+                patch.object(terminal.webbrowser, "open", return_value=True) as browser, \
+                patch("builtins.input", side_effect=inputs), redirect_stdout(io.StringIO()) as output:
+            terminal.plain_chat(assistant.Session(api))
+
+        transcript = output.getvalue()
+        self.assertEqual(transcript.count("2. [Lentil soup]"), 2)
+        self.assertIn("Opened Lentil soup", transcript)
+        self.assertIn("Opened Carrot soup", transcript)
+        self.assertNotIn("Slow soup", transcript)
+        self.assertEqual(model.call_count, 4)
+        self.assertEqual(browser.call_args_list, [
+            call("https://mealie.example/g/home/r/lentil-soup"),
+            call("https://mealie.example/g/home/r/carrot-soup"),
+        ])
+        self.assertEqual(api.writes, [])
+
+    def test_natural_language_search_uses_swedish_names_labels_and_cook_times(self):
+        api = Mealie()
+        weeknight = [{"name": "Vardagsmat"}]
+        api.recipes = {
+            "morotssoppa": {"slug": "morotssoppa", "name": "Morotssoppa", "tags": weeknight,
+                            "performTime": "30 minuter"},
+            "linssoppa": {"slug": "linssoppa", "name": "Linssoppa", "tags": weeknight,
+                          "performTime": "1 timme 10 minuter"},
+            "tomatsoppa": {"slug": "tomatsoppa", "name": "Tomatsoppa", "performTimeSeconds": 1200},
+            "svampsoppa": {"slug": "svampsoppa", "name": "Svampsoppa", "tags": weeknight,
+                           "totalTimeSeconds": 1200},
+        }
+        replies = iter([
+            tool_reply("get_search_vocabulary", {}),
+            tool_reply("browse_recipes", {"query": "soup", "tag": "Weeknight Meals", "max_cook_time": 30}),
+            tool_reply("browse_recipes", {"query": "sopp", "tag": "Vardagsmat", "max_cook_time": 30}),
+        ])
+        tool_results = []
+
+        def respond(*args, **kwargs):
+            last_message = args[4]["messages"][-1]
+            if last_message["role"] == "tool":
+                tool_results.append(json.loads(last_message["content"]))
+            return next(replies)
+
+        with patch.dict(terminal.os.environ, {"OPENAI_API_KEY": "dummy"}), \
+                patch.object(api, "items", wraps=api.items) as inventory, \
+                patch.object(assistant.client, "request", side_effect=respond):
+            result = terminal.chat_reply(
+                assistant.Session(api), "Show me soups tagged Weeknight Meals that take at most 30 minutes to cook."
+            )
+
+        self.assertIn("Morotssoppa", tool_results[0]["recipeTitles"])
+        self.assertEqual(tool_results[0]["tags"], ["Vardagsmat"])
+        self.assertEqual(tool_results[1], {"total": 0, "searchVocabulary": tool_results[0]})
+        self.assertEqual(result.text.splitlines()[0], "1. Morotssoppa")
+        self.assertEqual(len(result.links), 1)
+        inventory.assert_called_once_with("recipes")
+
+    def test_natural_language_search_can_explain_a_missing_tag_after_no_matches(self):
+        api = Mealie()
+        api.recipes["carrot-soup"].update(name="Morotssoppa", performTime="20 minuter")
+        replies = [
+            tool_reply("browse_recipes", {"query": "sopp", "tag": "Weeknight Meals", "max_cook_time": 30}),
+            answer_reply("Your collection has no Weeknight Meals tag."),
+        ]
+        session = assistant.Session(api)
+        with patch.dict(terminal.os.environ, {"OPENAI_API_KEY": "dummy"}), \
+                patch.object(assistant.client, "request", side_effect=replies):
+            result = terminal.chat_reply(session, "Show me quick soups tagged Weeknight Meals.")
+
+        self.assertEqual(result.text, "Your collection has no Weeknight Meals tag.")
+        self.assertEqual(result.links, ())
+        self.assertIn("No more matching recipes", terminal.command(session, "/more").text)
 
     def test_plain_terminal_hyperlink_uses_only_the_recipe_title_as_label(self):
         result = terminal.command(assistant.Session(Mealie()), "/search carrot")
@@ -279,7 +435,7 @@ class ScreenTests(unittest.IsolatedAsyncioTestCase):
         first_started = Event()
         release_first = Event()
 
-        def answer(chat, question, *, progress):
+        def answer(chat, question, *, progress, run_action):
             if question == "First question":
                 first_started.set()
                 if not release_first.wait(8):
@@ -514,7 +670,9 @@ class ScreenTests(unittest.IsolatedAsyncioTestCase):
         started = asyncio.Event()
         loop = asyncio.get_running_loop()
 
-        def answer(question, *, progress):
+        def answer(question, *, progress, run_action):
+            if question == "Show me the next page":
+                return run_action("browse_more", "{}", assistant.Library(session.api))
             loop.call_soon_threadsafe(started.set)
             return f"Two soups in your library. Asked: {question}"
 
@@ -528,7 +686,8 @@ class ScreenTests(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(session, "ask", side_effect=answer) as ask, \
                 patch.object(session.api, "call", return_value={"groupSlug": "home"}), \
-                patch.object(terminal.webbrowser, "open", side_effect=[False, True]) as browser, \
+                patch.object(terminal, "PAGE_SIZE", 1), \
+                patch.object(terminal.webbrowser, "open", side_effect=[False, True, True]) as browser, \
                 create_pipe_input() as pipe:
             app = build_screen(session, input=pipe, output=output)
             transcript_window = next(
@@ -543,26 +702,39 @@ class ScreenTests(unittest.IsolatedAsyncioTestCase):
                 pipe.send_text("/stat\t\r")
                 await asyncio.wait_for(wait_for_text("Default translation"), 2)
                 pipe.send_text("/sear\t soup\r")
-                await asyncio.wait_for(wait_for_transcript("2. Lentil soup"), 2)
+                await asyncio.wait_for(wait_for_transcript("Use /more for the next page."), 2)
                 await asyncio.wait_for(wait_for_text("Carrot soup"), 2)
                 self.assertNotIn("https://", transcript.text)
                 row = transcript.document.lines.index("1. Carrot soup")
                 y, x = transcript_window.render_info._rowcol_to_yx[row, 3]
                 pipe.send_text(f"\x1b[<0;{x + 1};{y + 1}M\x1b[<0;{x + 1};{y + 1}m")
                 await asyncio.wait_for(wait_for_transcript("Could not open your browser."), 2)
+                ask.assert_not_called()
+                pipe.send_text("Show me the next page\r")
+                await asyncio.wait_for(wait_for_transcript("2. Lentil soup"), 2)
+                await asyncio.wait_for(wait_for_text("No more matching recipes"), 2)
+                row = transcript.document.lines.index("2. Lentil soup")
+                y, x = transcript_window.render_info._rowcol_to_yx[row, 3]
+                pipe.send_text(f"\x1b[<0;{x + 1};{y + 1}M\x1b[<0;{x + 1};{y + 1}m")
+                async def wait_for_second_click():
+                    while browser.call_count < 2:
+                        await asyncio.sleep(0.01)
+
+                await asyncio.wait_for(wait_for_second_click(), 2)
                 pipe.send_text("/open 2\r")
                 await asyncio.wait_for(wait_for_text("Opened Lentil soup in your browser."), 2)
                 self.assertEqual(browser.call_args_list, [
                     call("https://mealie.example/g/home/r/carrot-soup"),
                     call("https://mealie.example/g/home/r/lentil-soup"),
+                    call("https://mealie.example/g/home/r/lentil-soup"),
                 ])
-                ask.assert_not_called()
+                ask.assert_called_once()
                 row = transcript.document.lines.index("Opened Lentil soup in your browser.")
                 y, x = transcript_window.render_info._rowcol_to_yx[row, 0]
                 pipe.send_text(f"What soups \x1b[<0;{x + 1};{y + 1}M\x1b[<0;{x + 1};{y + 1}mare there?\r")
                 await asyncio.wait_for(started.wait(), 2)
                 await asyncio.wait_for(wait_for_transcript("Two soups in your library."), 2)
-                ask.assert_called_once()
+                self.assertEqual(ask.call_count, 2)
                 self.assertEqual(ask.call_args.args, ("What soups are there?",))
                 self.assertTrue(callable(ask.call_args.kwargs["progress"]))
                 pipe.send_text("/quit\r")

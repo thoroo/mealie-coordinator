@@ -23,7 +23,7 @@ from prompt_toolkit.widgets import TextArea
 
 from .assistant import Session, printable
 from .pasted_recipe import QUOTE_ENDINGS
-from .terminal import CHAT_COLORS, CHAT_ERRORS, COMMANDS, command, library_host, line_style, open_recipe_link
+from .terminal import CHAT_COLORS, CHAT_ERRORS, COMMANDS, chat_reply, command, library_host, line_style, open_recipe_link
 
 WELCOME = """Ask about recipes in your Mealie library.
 
@@ -199,8 +199,8 @@ def build_chat(session, *, start_chat, quit_app, chat_list):
                 result = command(session, question)
                 post(finish, label, result.text, result.links)
                 return
-            answer = session.ask(question, progress=lambda message: post(set_activity, message))
-            post(finish, "Mealie", answer)
+            result = chat_reply(session, question, progress=lambda message: post(set_activity, message))
+            post(finish, "Mealie", result.text, result.links)
         except CHAT_ERRORS as exc:
             post(finish, "Error", str(exc))
 
@@ -236,7 +236,7 @@ def build_chat(session, *, start_chat, quit_app, chat_list):
         if name == "/save":
             start_request(question, saving)
             return
-        if name in {"/search", "/open"}:
+        if name in {"/search", "/more", "/open"}:
             start_request(question, "Reading your Mealie library…")
             return
         if question.startswith("/"):

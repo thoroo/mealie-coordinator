@@ -54,11 +54,16 @@ Ask follow-ups in the same session, such as “Which of those use lentils?” Pr
 
 The intro screen starts a new conversation when you submit a message or command. Press Esc to return to the intro and start another chat, or select an earlier chat by clicking it or pressing Tab and Enter. Each chat keeps its own transcript, recipe draft, and unsent message while the app stays open. Use `/quit` or Ctrl+D to exit.
 
-Use `/search soup` to find recipes with just your Mealie credentials. Search checks names, slugs, descriptions, tags, and categories and displays up to 15 matches. Click a title in full-screen chat or use the hyperlink in terminals that support them. Type `/open 3` to open the third recipe from the latest search in your browser.
+Use `/search soup` to find recipes with just your Mealie credentials. Search checks names, slugs, descriptions, tags, and categories. Add filters with `/search soup --tag "Weeknight Meals" --category Dinner --max-cook-time 30`, or leave out `soup` to filter the whole library. Tag and category filters match names or slugs without regard to case. The cook-time limit is inclusive and measured in minutes. Recipes need a readable cook time to match this filter.
+
+Search displays up to 15 recipes per page. Use `/more` to continue the same search. Click a recipe title in full-screen chat or use the hyperlink in terminals that support them. Type `/open 16` to open result 16 after displaying its page. Numbers stay valid across pages of the latest search.
+
+With an OpenAI key configured, you can also ask “Show me soups tagged Weeknight Meals that take at most 30 minutes to cook.” Chat can check a sample of recipe titles and the collection’s tag and category names to choose search terms in the collection’s language. For example, an English search can match Swedish titles such as “Morotssoppa.” An explicit tag still needs a matching label in Mealie. Then ask “Show me the next page” or “Open result 16,” or use the equivalent slash commands on the same results.
 
 | Command | Action |
 | --- | --- |
-| `/search QUERY` | Find matching recipes and display linked titles |
+| `/search [QUERY] [--tag TAG] [--category CATEGORY] [--max-cook-time MINUTES]` | Find recipes by text, filters, or both |
+| `/more` | Show the next page of the latest search |
 | `/open NUMBER` | Open a result from the latest search in your browser |
 | `/add [LANGUAGE]` | Paste a recipe and open an editable draft |
 | `/status` | Show the Mealie host and translation default |
