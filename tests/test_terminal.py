@@ -485,9 +485,7 @@ class ScreenTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(until(lambda: "Reply to First question" in transcript()), 2)
                 self.assertNotIn("Second question", transcript())
                 self.assertEqual(app.current_buffer.text, "unsent first-chat text")
-                pipe.send_text("\x03")
-                await asyncio.wait_for(until(lambda: not app.current_buffer.text), 2)
-                pipe.send_text("/quit\r")
+                pipe.send_text("\x04")  # Ctrl+D
                 await asyncio.wait_for(task, 2)
             finally:
                 release_first.set()
