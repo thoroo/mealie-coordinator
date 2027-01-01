@@ -307,7 +307,7 @@ class TerminalTests(unittest.TestCase):
                 patch("builtins.input", side_effect=prompts()), redirect_stdout(io.StringIO()) as output:
             terminal.plain_chat(session)
             journal, = Path(workdir).glob("add-*.json")
-            self.assertEqual(json.loads(journal.read_text())["jobs"][0]["status"], "applied")
+            self.assertEqual(json.loads(journal.read_text(encoding="utf-8"))["jobs"][0]["status"], "applied")
 
         ask.assert_not_called()
         ai.assert_called_once()
@@ -346,7 +346,7 @@ class TerminalTests(unittest.TestCase):
             self.assertEqual(session.api.parser_requests, [])
             result = terminal.command(session, "/save")
             journal, = Path(workdir).glob("add-*.json")
-            saved_job = json.loads(journal.read_text())["jobs"][0]
+            saved_job = json.loads(journal.read_text(encoding="utf-8"))["jobs"][0]
 
         url = "https://mealie.example/g/home/r/lemon-soup"
         self.assertEqual(result.text.splitlines()[0], url)
@@ -396,7 +396,7 @@ class TerminalTests(unittest.TestCase):
             self.assertIn("Check Mealie and the journal", terminal.command(session, "/save").text)
             self.assertIn("prior write needs reconciliation", terminal.command(session, "/save").text)
             journal, = Path(workdir).glob("add-*.json")
-            job = json.loads(journal.read_text())["jobs"][0]
+            job = json.loads(journal.read_text(encoding="utf-8"))["jobs"][0]
             self.assertEqual(job["createdSlug"], "lemon-soup")
             self.assertEqual(job["status"], "needs-review")
             self.assertEqual(len(session.api.writes), 1)
@@ -481,12 +481,13 @@ class ScreenTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("First question", transcript())
                 pipe.send_text("\x1b")
                 await asyncio.wait_for(until(lambda: chat_row("1. First question") is not None), 3)
-                x, y = app.output.get_size().columns - 2, chat_row("1. First question")
-                pipe.send_text(f"\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m")
+                pipe.send_text("\t\r")
                 await asyncio.wait_for(until(lambda: "Reply to First question" in transcript()), 2)
                 self.assertNotIn("Second question", transcript())
                 self.assertEqual(app.current_buffer.text, "unsent first-chat text")
-                pipe.send_text("\x03/quit\r")
+                pipe.send_text("\x03")
+                await asyncio.wait_for(until(lambda: not app.current_buffer.text), 2)
+                pipe.send_text("/quit\r")
                 await asyncio.wait_for(task, 2)
             finally:
                 release_first.set()
@@ -552,10 +553,11 @@ class ScreenTests(unittest.IsolatedAsyncioTestCase):
                 pipe.send_text("\t\r")
                 await asyncio.wait_for(until(lambda: app.current_buffer.text == "unsent text"), 2)
                 self.assertEqual(window.vertical_scroll, reading_position)
-                pipe.send_text("\x03\x1b[6~")
+                pipe.send_text("\x03")
+                await asyncio.wait_for(until(lambda: not app.current_buffer.text), 2)
+                pipe.send_text("\x1b[6~")  # Page Down
                 await asyncio.wait_for(until(lambda: window.vertical_scroll > reading_position), 2)
-                if not sees("Default translation"):
-                    pipe.send_text("\x1b[6~")
+                pipe.send_text("\x1b[1;5F")  # Ctrl+End
                 await asyncio.wait_for(until(lambda: sees("Default translation")), 2)
                 pipe.send_text("/quit\r")
                 await asyncio.wait_for(task, 2)
