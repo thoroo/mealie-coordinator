@@ -1,5 +1,8 @@
 # Mealie Coordinator
 
+[![CI](https://github.com/thoroo/mealie-coordinator/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/thoroo/mealie-coordinator/actions/workflows/ci.yml?query=branch%3Amain+event%3Apush)
+[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue?logo=python&logoColor=white)](https://github.com/thoroo/mealie-coordinator/blob/main/pyproject.toml)
+
 > **Work in progress.** Mealie Coordinator is still under active development.
 
 Ask questions about your connected Mealie collection, or create a reviewable plan to translate, edit, or add recipes.
